@@ -84,10 +84,11 @@ bool IsUnderSaveRoot(const QString &path) {
 }
 
 QString DefaultNameTemplate() {
-	// {post} vanishes outside discussion comments (empty segments are
-	// dropped), so the default adapts: plain chats get
-	// chat/date/time_name, comment threads get chat/post/date/...
-	return u"{chat_title}\\{post}\\{yyyy-MM-dd}\\{time}_{orig_name}"_q;
+	// {topic} and {post} vanish when not applicable (empty segments are
+	// dropped), so the default adapts: forums get chat/topic/date/...,
+	// discussion comments get chat/post/date/..., plain chats get
+	// chat/date/...
+	return u"{chat_title}\\{topic}\\{post}\\{yyyy-MM-dd}\\{time}_{orig_name}"_q;
 }
 
 namespace {

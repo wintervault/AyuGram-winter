@@ -1374,6 +1374,7 @@ void from_json(const nlohmann::json &j, AyuSettings &s) {
 			u"{chat_title}\\{yyyy-MM-dd}\\{msg_id}_{orig_name}"_q,
 			u"{chat_title}\\{topic}\\{yyyy-MM-dd}\\{msg_id}_{orig_name}"_q,
 			u"{chat_title}\\{topic}\\{yyyy-MM-dd}\\{time}_{orig_name}"_q,
+			u"{chat_title}\\{post}\\{yyyy-MM-dd}\\{time}_{orig_name}"_q,
 		};
 		if (std::any_of(legacyDefaults.begin(), legacyDefaults.end(), [&](const QString &legacy) {
 			return templateValue == legacy;
