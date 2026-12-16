@@ -11,6 +11,7 @@
 #include "ayu/data/entities.h"
 #include "ayu/features/monitor/monitor_downloader.h"
 #include "ayu/features/monitor/monitor_queue.h"
+#include "ayu/features/monitor/monitor_report.h"
 #include "ayu/utils/telegram_helpers.h"
 #include "base/unixtime.h"
 #include "core/application.h"
@@ -29,10 +30,12 @@
 
 #include <QCryptographicHash>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
 #include <QSet>
 #include <QStorageInfo>
+#include <QTimer>
 
 #include <map>
 #include <tuple>
@@ -72,7 +75,7 @@ QString ResolveSaveRoot() {
 }
 
 QString DefaultNameTemplate() {
-	return u"{chat_title}\\{topic}\\{yyyy-MM-dd}\\{msg_id}_{orig_name}"_q;
+	return u"{chat_title}\\{topic}\\{yyyy-MM-dd}\\{time}_{orig_name}"_q;
 }
 
 namespace {
@@ -429,6 +432,57 @@ enum class EnsureResult {
 	}
 }
 
+// Move an archived file of a deleted/replaced message into the (DEL)
+// mirror tree: saveRoot/(DEL)/<original relative path>. Works for any
+// naming template (the tree is derived from the actual path, not from
+// the template). Same-volume rename, so it is O(1). Idempotent.
+[[nodiscard]] bool MoveIntoDeleted(MonitorFile &row) {
+	const auto root = ResolveSaveRoot();
+	const auto path = QString::fromStdString(row.filePath);
+	if (path.isEmpty() || !path.startsWith(root)) {
+		return false;
+	}
+	const auto marker = u"(DEL)/"_q;
+	if (QStringView(path).mid(root.size()).startsWith(marker)) {
+		// Already inside the mirror tree (repeated delete events).
+		return true;
+	}
+	const auto target = root + marker + path.mid(root.size());
+	if (!QDir().mkpath(QFileInfo(target).absolutePath())) {
+		return false;
+	}
+	QFile file(path);
+	if (!file.rename(target)) {
+		// Most likely the file is open in another program (Windows).
+		return false;
+	}
+	row.filePath = target.toStdString();
+	AyuDatabase::Monitor::updateMonitorFile(row);
+	return true;
+}
+
+// A failed move (open file) gets exactly one delayed retry; anything
+// still failing stays in place - the report notes it instead.
+void MoveIntoDeletedWithRetry(MonitorFile row) {
+	if (MoveIntoDeleted(row)) {
+		return;
+	}
+	QTimer::singleShot(5000, [row]() mutable {
+		MoveIntoDeleted(row);
+	});
+}
+
+// Move every archived file of a message into the (DEL) tree: rows with
+// a file of their own (done status excludes duplicates and markers).
+void MoveMessageFilesIntoDeleted(ID userId, ID peerId, int messageId) {
+	auto files = AyuDatabase::Monitor::getMonitorVersions(userId, peerId, messageId);
+	for (auto &file : files) {
+		if (file.status == int(MonitorFileStatus::done)) {
+			MoveIntoDeletedWithRetry(std::move(file));
+		}
+	}
+}
+
 [[nodiscard]] std::optional<PendingMedia> ExtractMedia(
 		not_null<HistoryItem*> item) {
 	const auto media = item->media();
@@ -505,7 +559,8 @@ enum class EnsureResult {
 		origName = u"photo_%1.jpg"_q.arg(media.mediaId);
 	}
 	const auto origInfo = QFileInfo(origName);
-	const auto date = base::unixtime::parse(item->date()).date().toString(u"yyyy-MM-dd"_q);
+	const auto sent = base::unixtime::parse(item->date());
+	const auto date = sent.date().toString(u"yyyy-MM-dd"_q);
 
 	auto relative = std::move(templ);
 	const auto vars = std::vector<std::pair<QString, QString>>{
@@ -522,6 +577,10 @@ enum class EnsureResult {
 		{ u"orig_name"_q, SanitizeNamePart(origName) },
 		{ u"date"_q, date },
 		{ u"yyyy-MM-dd"_q, date },
+		// Sender wall-clock time for readable file names ("14.35_x.jpg"):
+		// a colon is not path-hostile on Linux, but stays out on
+		// principle.
+		{ u"time"_q, sent.time().toString(u"HH.mm"_q) },
 	};
 	for (const auto &[key, value] : vars) {
 		relative.replace('{' + key + '}', value);
@@ -716,6 +775,7 @@ EnsureResult EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 				dup.date = item->date();
 				dup.downloadedDate = base::unixtime::now();
 				AyuDatabase::Monitor::addMonitorFile(dup);
+				ScheduleMonitorReport(userId);
 				AppendEvent(
 					userId,
 					0,
@@ -841,6 +901,21 @@ EnsureResult EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 		}
 		fresh.fakeId = rowId.value();
 		row = std::move(fresh);
+		if (version >= 2) {
+			// Earlier versions were replaced by this one: file them
+			// into (DEL) - they are what disappeared from the chat.
+			auto older = AyuDatabase::Monitor::getMonitorVersions(
+				userId,
+				peerId,
+				msgId);
+			for (auto &file : older) {
+				if (file.version < version
+					&& file.status == int(MonitorFileStatus::done)) {
+					MoveIntoDeletedWithRetry(std::move(file));
+				}
+			}
+		}
+		ScheduleMonitorReport(userId);
 	}
 
 	const auto rowId = row->fakeId;
@@ -871,6 +946,19 @@ EnsureResult EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 					: u"failed (%1): %2"_q.arg(
 						QString::fromLatin1(ReasonName(reason)),
 						path));
+			if (ok) {
+				// The download may have finished after the message was
+				// deleted or replaced: file the result into (DEL).
+				const auto latest = AyuDatabase::Monitor::getLatestFileVersion(
+					userId,
+					peerId,
+					msgId);
+				if (existing->deletedDate > 0
+					|| (latest.has_value() && *latest > existing->version)) {
+					MoveIntoDeleted(*existing);
+				}
+			}
+			ScheduleMonitorReport(userId);
 		}
 	};
 
@@ -947,6 +1035,9 @@ void HandleItemDeleted(
 			msgId,
 			now,
 			caption);
+		// Archived files of the message move into the (DEL) mirror
+		// tree, so the folder itself tells the story.
+		MoveMessageFilesIntoDeleted(userId, peerId, msgId);
 	} else {
 		// The message carried media but nothing was archived from it:
 		// leave a marker row, or the deletion would leave no trace at
@@ -972,6 +1063,7 @@ void HandleItemDeleted(
 			AyuDatabase::Monitor::addMonitorFile(marker);
 		}
 	}
+	ScheduleMonitorReport(userId);
 	AppendEvent(
 		userId,
 		1,

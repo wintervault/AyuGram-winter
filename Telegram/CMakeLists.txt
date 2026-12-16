@@ -233,6 +233,8 @@ set(ayugram_files
         ayu/features/monitor/monitor_downloader.h
         ayu/features/monitor/monitor_queue.cpp
         ayu/features/monitor/monitor_queue.h
+        ayu/features/monitor/monitor_report.cpp
+        ayu/features/monitor/monitor_report.h
         ayu/features/message_shot/message_shot.cpp
         ayu/features/message_shot/message_shot.h
         ayu/features/message_shot/message_shot_theme_state.cpp
