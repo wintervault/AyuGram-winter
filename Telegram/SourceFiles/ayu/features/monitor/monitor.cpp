@@ -129,9 +129,11 @@ struct PendingMedia {
 		current = parent;
 	}
 	// The stub is a forward of the channel post: its sender is the
-	// channel itself, while comments come from users.
+	// broadcast channel itself, while comments come from users (an
+	// anonymous group admin writes with the megagroup as the sender -
+	// isChannel() would match that too, isBroadcast() does not).
 	const auto from = current->from();
-	if (!from || !from->isChannel()) {
+	if (!from || !from->isBroadcast()) {
 		return QString();
 	}
 	auto title = current->originalText().text.simplified();
@@ -506,8 +508,10 @@ enum class EnsureResult {
 	if (segments.isEmpty()) {
 		return false;
 	}
-	for (const auto &segment : segments) {
-		if (segment == u"(DEL)"_q) {
+	// The mirror marker is a directory: never treat a file named
+	// "(DEL)" (possible in pre-reservation records) as one.
+	for (auto i = 0; i + 1 < segments.size(); ++i) {
+		if (segments[i] == u"(DEL)"_q) {
 			// Already inside a mirror folder (repeated delete events
 			// and the pre-v1.4.2 root-level shape alike).
 			return true;
