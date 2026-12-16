@@ -185,7 +185,12 @@ auto storage = make_storage(
 		make_column("status", &MonitorFile::status),
 		make_column("errorInfo", &MonitorFile::errorInfo),
 		make_column("date", &MonitorFile::date),
-		make_column("downloadedDate", &MonitorFile::downloadedDate)
+		make_column("downloadedDate", &MonitorFile::downloadedDate),
+		// Defaults matter for the migration: ALTER TABLE ADD COLUMN on
+		// existing databases carries them, so pre-v1.4 rows read back
+		// as 0 / empty instead of NULL.
+		make_column("deletedDate", &MonitorFile::deletedDate, default_value(0)),
+		make_column("caption", &MonitorFile::caption, default_value(std::string()))
 	),
 	make_table<MonitorEvent>(
 		"MonitorEvent",
@@ -1183,6 +1188,18 @@ bool hasMonitorDuplicateRow(
 	} catch (std::exception &ex) {
 		LOG(("Failed to check monitor duplicate row: %1").arg(ex.what()));
 		return true; // fail closed: never stack duplicate rows on errors
+	}
+}
+
+void updateMonitorDuplicatePaths(const std::string &from, const std::string &to) {
+	try {
+		storage.update_all(
+			set(c(&MonitorFile::filePath) = to),
+			where(
+				c(&MonitorFile::status) == int(MonitorFileStatus::skipped) &&
+				c(&MonitorFile::filePath) == from));
+	} catch (std::exception &ex) {
+		LOG(("Failed to update monitor duplicate paths: %1").arg(ex.what()));
 	}
 }
 

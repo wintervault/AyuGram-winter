@@ -426,11 +426,26 @@ void ActivityView::refreshFinishedRows(
 			if (!fresh.has_value()) {
 				continue;
 			}
-			row.done = (fresh->status == int(MonitorFileStatus::done));
+			// The DB path may have moved into the (DEL) tree while the
+			// task was running; follow it here too.
+			row.path = QString::fromStdString(fresh->filePath);
+			row.done = (fresh->status == int(MonitorFileStatus::done))
+				|| (row.duplicate && QFileInfo::exists(row.path));
 			row.status = StatusText(*fresh, &row.statusColor);
+			if (row.duplicate || row.marker) {
+				// meta keeps the human note ("duplicate of #A" / the
+				// marker reason) - the DB text did not change here.
+				continue;
+			}
 			row.meta = u"v%1 · %2"_q
 				.arg(fresh->version)
 				.arg(MonitorFormatBytes(fresh->fileSize));
+			if (row.superseded && fresh->deletedDate == 0) {
+				// The "what replaced it" note matters more than the
+				// fresh download timestamp.
+				row.status = u"Replaced by v%1"_q.arg(fresh->version + 1);
+				row.statusColor = kStatusPending;
+			}
 		}
 	}
 }
@@ -987,16 +1002,30 @@ void ActivityView::mousePressEvent(QMouseEvent *e) {
 	const auto [groupIndex, rowIndex] = *hit;
 	const auto &group = _groups[groupIndex];
 	if (rowIndex < 0) {
-		// Group header: open the OLDEST archived version - the one that
-		// disappeared from the chat is the whole point of the archive;
-		// the current version is still visible in the chat itself.
+		// Group header (left click only): open the OLDEST archived
+		// version - the one that disappeared from the chat is the
+		// whole point of the archive. Falls back to the first-seen
+		// file via a duplicate row in duplicate-only groups.
+		if (e->button() != Qt::LeftButton) {
+			return;
+		}
+		const auto openRow = [](const VersionRow &row) {
+			QDesktopServices::openUrl(QUrl::fromLocalFile(row.path));
+		};
 		for (const auto &row : group.rows) {
 			if (!row.marker
 				&& !row.duplicate
 				&& row.done
 				&& QFileInfo::exists(row.path)) {
-				QDesktopServices::openUrl(QUrl::fromLocalFile(row.path));
-				break;
+				openRow(row);
+				return;
+			}
+		}
+		for (const auto &row : group.rows) {
+			if (row.duplicate
+				&& QFileInfo::exists(row.path)) {
+				openRow(row);
+				return;
 			}
 		}
 		return;

@@ -456,13 +456,18 @@ enum class EnsureResult {
 		// Most likely the file is open in another program (Windows).
 		return false;
 	}
+	// Duplicate rows point at the first-seen file path: follow the move
+	// so "open the first-seen file" keeps working from inside (DEL).
+	AyuDatabase::Monitor::updateMonitorDuplicatePaths(
+		row.filePath,
+		target.toStdString());
 	row.filePath = target.toStdString();
 	AyuDatabase::Monitor::updateMonitorFile(row);
 	return true;
 }
 
 // A failed move (open file) gets exactly one delayed retry; anything
-// still failing stays in place - the report notes it instead.
+// still failing stays in place, keeping its live-tree record.
 void MoveIntoDeletedWithRetry(MonitorFile row) {
 	if (MoveIntoDeleted(row)) {
 		return;
@@ -577,9 +582,9 @@ void MoveMessageFilesIntoDeleted(ID userId, ID peerId, int messageId) {
 		{ u"orig_name"_q, SanitizeNamePart(origName) },
 		{ u"date"_q, date },
 		{ u"yyyy-MM-dd"_q, date },
-		// Sender wall-clock time for readable file names ("14.35_x.jpg"):
-		// a colon is not path-hostile on Linux, but stays out on
-		// principle.
+		// Local wall-clock time of the send moment, for readable file
+		// names ("14.35_x.jpg"); a colon would be hostile in paths on
+		// some systems, the dot is not.
 		{ u"time"_q, sent.time().toString(u"HH.mm"_q) },
 	};
 	for (const auto &[key, value] : vars) {
@@ -955,7 +960,7 @@ EnsureResult EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 					msgId);
 				if (existing->deletedDate > 0
 					|| (latest.has_value() && *latest > existing->version)) {
-					MoveIntoDeleted(*existing);
+					MoveIntoDeletedWithRetry(*existing);
 				}
 			}
 			ScheduleMonitorReport(userId);

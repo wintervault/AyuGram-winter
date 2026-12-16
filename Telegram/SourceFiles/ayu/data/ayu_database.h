@@ -101,6 +101,9 @@ bool hasMonitorDuplicateRow(
 	ID mediaId,
 	const std::string &type,
 	int messageId);
+// When an archived file moves into the (DEL) tree, every duplicate row
+// pointing at the old location follows it.
+void updateMonitorDuplicatePaths(const std::string &from, const std::string &to);
 
 }
 

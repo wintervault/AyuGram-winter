@@ -662,6 +662,7 @@ void InnerWidget::saveState(not_null<SectionMemento*> memento) {
 		_items.clear();
 		_messageIds.clear();
 		_itemsByData.clear();
+		_itemRealIds.clear();
 		_upLoaded = false;
 		_downLoaded = true;
 		return;
@@ -686,6 +687,7 @@ void InnerWidget::restoreState(not_null<SectionMemento*> memento) {
 		_messageIds.clear();
 		_itemsByData.clear();
 		_itemDates.clear();
+		_itemRealIds.clear();
 		_upLoaded = false;
 		_downLoaded = true;
 		_searchQuery = memento->takeSearchQuery();
@@ -725,6 +727,7 @@ void InnerWidget::applySearch(const QString &query) {
 		_messageIds.clear();
 		_itemsByData.clear();
 		_itemDates.clear();
+		_itemRealIds.clear();
 		updateMinMaxIds();
 		updateEmptyText();
 		updateSize();

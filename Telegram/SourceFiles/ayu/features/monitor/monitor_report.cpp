@@ -68,6 +68,42 @@ ID &PendingUserId() {
 	return out;
 }
 
+// Percent-encode a relative file path for href/src: keeps the path
+// structure but escapes everything URL-hostile - a "#" in a chat or
+// file name would otherwise truncate the link at the fragment.
+// Surrogate pairs (emoji are common in chat titles) must be encoded as
+// one unit, or their halves corrupt into U+FFFD bytes.
+[[nodiscard]] QString EncodeUrlPath(const QString &path) {
+	auto out = QString();
+	out.reserve(path.size());
+	for (auto i = 0; i < path.size();) {
+		const auto ch = path[i];
+		const auto unreserved = (ch == u'/' || ch == u'-' || ch == u'_'
+				|| ch == u'.' || ch == u'~')
+			|| (ch >= u'0' && ch <= u'9')
+			|| (ch >= u'a' && ch <= u'z')
+			|| (ch >= u'A' && ch <= u'Z');
+		if (unreserved) {
+			out += ch;
+			++i;
+			continue;
+		}
+		const auto low = (i + 1 < path.size())
+			? path[i + 1]
+			: QChar();
+		const auto pair = (ch.isHighSurrogate() && low.isLowSurrogate())
+			? 2
+			: 1;
+		const auto bytes = path.mid(i, pair).toUtf8();
+		for (const auto b : bytes) {
+			out += u'%';
+			out += QString::number(uchar(b), 16).rightJustified(2, u'0').toUpper();
+		}
+		i += pair;
+	}
+	return out;
+}
+
 [[nodiscard]] QString ReportTime(int unixtime) {
 	return base::unixtime::parse(unixtime).toString(u"MM-dd HH:mm"_q);
 }
@@ -258,11 +294,11 @@ h1{font-size:22px;font-weight:650;letter-spacing:-.01em;margin:0}
 				continue;
 			}
 			html += u"<a class=\"file\" href=\"%1\">"_q
-				.arg(EscapeHtml(rel));
+				.arg(EncodeUrlPath(rel));
 			if (row->type == "photo"
 				&& row->status == int(MonitorFileStatus::done)) {
 				html += u"<img class=\"thumb\" loading=\"lazy\" src=\"%1\" alt=\"\">"_q
-					.arg(EscapeHtml(rel));
+					.arg(EncodeUrlPath(rel));
 			} else {
 				html += u"<div class=\"thumb placeholder\">%1</div>"_q
 					.arg(EscapeHtml(QString::fromStdString(row->type)));
