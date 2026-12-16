@@ -442,21 +442,44 @@ enum class EnsureResult {
 }
 
 // Move an archived file of a deleted/replaced message into the (DEL)
-// mirror tree: saveRoot/(DEL)/<original relative path>. Works for any
-// naming template (the tree is derived from the actual path, not from
-// the template). Same-volume rename, so it is O(1). Idempotent.
+// mirror folder INSIDE its conversation folder:
+//   root/chat/(DEL)/<rest of the path>.
+// Browsing the save root, deletions of a chat live inside that chat.
+// A template without a conversation layer keeps the root-level mirror
+// (root/(DEL)/name). Works for any naming template (the position is
+// derived from the actual path, not from the template). Same-volume
+// rename, so it is O(1). Idempotent: any "(DEL)" segment means the
+// file is already inside a mirror folder.
 [[nodiscard]] bool MoveIntoDeleted(MonitorFile &row) {
 	const auto root = ResolveSaveRoot();
 	const auto path = QString::fromStdString(row.filePath);
 	if (path.isEmpty() || !IsUnderSaveRoot(path)) {
 		return false;
 	}
-	const auto marker = u"(DEL)/"_q;
-	if (QStringView(path).mid(root.size()).startsWith(marker)) {
-		// Already inside the mirror tree (repeated delete events).
+	const auto rel = path.mid(root.size());
+	const auto segments = rel.split('/');
+	if (segments.isEmpty()) {
+		return false;
+	}
+	for (const auto &segment : segments) {
+		if (segment == u"(DEL)"_q) {
+			// Already inside a mirror folder (repeated delete events
+			// and the pre-v1.4.2 root-level shape alike).
+			return true;
+		}
+	}
+	auto target = QString();
+	if (segments.size() == 1) {
+		target = root + u"(DEL)/"_q + segments.front();
+	} else {
+		target = root
+			+ segments.front()
+			+ u"/(DEL)/"_q
+			+ segments.mid(1).join(QChar(u'/'));
+	}
+	if (target == path) {
 		return true;
 	}
-	const auto target = root + marker + path.mid(root.size());
 	if (!QDir().mkpath(QFileInfo(target).absolutePath())) {
 		return false;
 	}
@@ -609,11 +632,14 @@ void MoveMessageFilesIntoDeleted(ID userId, ID peerId, int messageId) {
 			segments.push_back(segment);
 		}
 	}
-	// The mirror-tree folder name is reserved: a chat literally named
-	// "(DEL)" (or a template starting with it) would land live files
-	// inside the deleted tree and confuse the move idempotence check.
-	if (!segments.isEmpty() && segments.front() == u"(DEL)"_q) {
-		segments.front() = u"_(DEL)"_q;
+	// The mirror folder name is reserved at any depth: a chat or topic
+	// literally named "(DEL)" (or a template segment) would land live
+	// files inside the deleted tree and confuse the move idempotence
+	// check, which treats any "(DEL)" segment as the mirror marker.
+	for (auto &segment : segments) {
+		if (segment == u"(DEL)"_q) {
+			segment = u"_(DEL)"_q;
+		}
 	}
 	if (segments.isEmpty()) {
 		return QString();
