@@ -427,8 +427,10 @@ void ActivityView::refreshFinishedRows(
 				continue;
 			}
 			// The DB path may have moved into the (DEL) tree while the
-			// task was running; follow it here too.
+			// task was running; follow it here too. The deletion stamp
+			// may have landed in the same window.
 			row.path = QString::fromStdString(fresh->filePath);
+			row.deletedDate = fresh->deletedDate;
 			row.done = (fresh->status == int(MonitorFileStatus::done))
 				|| (row.duplicate && QFileInfo::exists(row.path));
 			row.status = StatusText(*fresh, &row.statusColor);
