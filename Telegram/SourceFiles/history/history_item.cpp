@@ -4412,7 +4412,9 @@ void HistoryItem::applyTTL(TimeId destroyAt) {
 		crl::on_main(session, [session, id = fullId()]{
 			if (const auto item = session->data().message(id)) {
 				// AyuGram monitor: capture media before destroy
-				AyuFeatures::Monitor::HandleItemDeleted(item);
+				AyuFeatures::Monitor::HandleItemDeleted(
+					item,
+					AyuFeatures::Monitor::DeleteReason::Ttl);
 				processMessageDelete(item);
 			}
 		});

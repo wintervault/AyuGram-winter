@@ -796,11 +796,14 @@ bool hasMonitorFile(ID userId, ID mediaId, const std::string &type) {
 
 std::optional<MonitorFile> getMonitorFile(ID userId, ID mediaId, const std::string &type) {
 	try {
+		// Skipped rows are bookkeeping (duplicates, deletion markers):
+		// the dedup/repair lookups must only see real archive rows.
 		auto rows = storage.get_all<MonitorFile>(
 			where(
 				c(&MonitorFile::userId) == userId &&
 				c(&MonitorFile::mediaId) == mediaId &&
-				c(&MonitorFile::type) == type),
+				c(&MonitorFile::type) == type &&
+				c(&MonitorFile::status) != int(MonitorFileStatus::skipped)),
 			order_by(&MonitorFile::fakeId).desc(),
 			limit(1));
 		if (rows.empty()) {
@@ -921,6 +924,14 @@ MonitorFilePage getMonitorFilesPage(
 					continue;
 				}
 				if (filter.minVersion > 0 && row.version < filter.minVersion) {
+					continue;
+				}
+				if (filter.deletedOnly && row.deletedDate == 0) {
+					continue;
+				}
+				if (filter.duplicateOnly
+					&& (row.status != int(MonitorFileStatus::skipped)
+						|| row.filePath.empty())) {
 					continue;
 				}
 				result.rows.push_back(row);
@@ -1056,6 +1067,14 @@ MonitorGlobalStats getGlobalStats(ID userId, int dayStart) {
 		if (!failedRows.empty()) {
 			stats.failedCount = std::get<0>(failedRows.front());
 		}
+		auto deletedRows = storage.select(
+			columns(count(&MonitorFile::fakeId)),
+			where(
+				c(&MonitorFile::userId) == userId &&
+				c(&MonitorFile::deletedDate) > 0));
+		if (!deletedRows.empty()) {
+			stats.deletedCount = std::get<0>(deletedRows.front());
+		}
 	} catch (std::exception &ex) {
 		LOG(("Failed to get global stats: %1").arg(ex.what()));
 	}
@@ -1100,6 +1119,70 @@ void failPendingMonitorFiles(ID userId) {
 				c(&MonitorFile::status) == int(MonitorFileStatus::pending)));
 	} catch (std::exception &ex) {
 		LOG(("Failed to fail pending monitor files: %1").arg(ex.what()));
+	}
+}
+
+void markMonitorFilesDeleted(
+		ID userId,
+		ID peerId,
+		int messageId,
+		int deletedDate,
+		const std::string &caption) {
+	try {
+		// One UPDATE for every row of the message (all versions plus any
+		// duplicate rows); a purge-sized delete storm stays linear in
+		// single statements instead of per-row read-modify-write.
+		storage.update_all(
+			set(
+				c(&MonitorFile::deletedDate) = deletedDate,
+				c(&MonitorFile::caption) = caption),
+			where(
+				c(&MonitorFile::userId) == userId &&
+				c(&MonitorFile::peerId) == peerId &&
+				c(&MonitorFile::messageId) == messageId));
+	} catch (std::exception &ex) {
+		LOG(("Failed to mark monitor files deleted: %1").arg(ex.what()));
+	}
+}
+
+bool hasMonitorMessageRows(ID userId, ID peerId, int messageId) {
+	try {
+		// Any row at all (archive, duplicate or an earlier marker - the
+		// marker itself blocks a second marker on repeated events).
+		auto rows = storage.get_all<MonitorFile>(
+			where(
+				c(&MonitorFile::userId) == userId &&
+				c(&MonitorFile::peerId) == peerId &&
+				c(&MonitorFile::messageId) == messageId),
+			limit(1));
+		return !rows.empty();
+	} catch (std::exception &ex) {
+		LOG(("Failed to check monitor message rows: %1").arg(ex.what()));
+		return true; // fail closed: never stack markers on errors
+	}
+}
+
+bool hasMonitorDuplicateRow(
+		ID userId,
+		ID mediaId,
+		const std::string &type,
+		int messageId) {
+	try {
+		// Duplicate rows: skipped status with a path pointing at the
+		// first-seen file. Markers (skipped, empty path) never match:
+		// they carry no mediaId of their own.
+		auto rows = storage.get_all<MonitorFile>(
+			where(
+				c(&MonitorFile::userId) == userId &&
+				c(&MonitorFile::mediaId) == mediaId &&
+				c(&MonitorFile::type) == type &&
+				c(&MonitorFile::messageId) == messageId &&
+				c(&MonitorFile::status) == int(MonitorFileStatus::skipped)),
+			limit(1));
+		return !rows.empty();
+	} catch (std::exception &ex) {
+		LOG(("Failed to check monitor duplicate row: %1").arg(ex.what()));
+		return true; // fail closed: never stack duplicate rows on errors
 	}
 }
 

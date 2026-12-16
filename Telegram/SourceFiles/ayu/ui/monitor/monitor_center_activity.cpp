@@ -18,6 +18,7 @@
 #include "lang/lang_keys.h"
 #include "main/main_session.h"
 #include "styles/style_boxes.h"
+#include "styles/style_menu_icons.h"
 #include "styles/style_window.h"
 #include "ui/painter.h"
 #include "ui/style/style_core_scale.h"
@@ -27,6 +28,7 @@
 #include <QDesktopServices>
 #include <QFileInfo>
 #include <QUrl>
+#include <algorithm>
 #include <map>
 #include <set>
 
@@ -72,6 +74,7 @@ constexpr auto kPageSize = 50;
 constexpr auto kStatusDone = 0;
 constexpr auto kStatusPending = 1;
 constexpr auto kStatusFailed = 2;
+constexpr auto kStatusDeleted = 3;
 
 [[nodiscard]] QString TimeText(int unixtime) {
 	const auto parsed = base::unixtime::parse(unixtime);
@@ -85,6 +88,18 @@ constexpr auto kStatusFailed = 2;
 }
 
 [[nodiscard]] QString StatusText(const MonitorFile &file, int *color) {
+	if (file.status == int(MonitorFileStatus::skipped)) {
+		// Bookkeeping rows: duplicates point at the first-seen file,
+		// markers carry no file at all.
+		*color = kStatusPending;
+		return file.filePath.empty() ? u"Deleted"_q : u"Duplicate"_q;
+	}
+	if (file.deletedDate > 0) {
+		// The deletion is the more important timestamp: the download
+		// time lives on in the meta of the marker/duplicate rows only.
+		*color = kStatusDeleted;
+		return u"Del %1"_q.arg(TimeText(file.deletedDate));
+	}
 	if (file.status == int(MonitorFileStatus::done)) {
 		*color = kStatusDone;
 		return TimeText(file.downloadedDate);
@@ -136,6 +151,8 @@ ActivityView::ActivityView(
 		u"Done"_q,
 		u"Failed"_q,
 		u"Replaced"_q,
+		u"Deleted"_q,
+		u"Duplicate"_q,
 	};
 	// loadPage reads this; the full list arrives in refreshStats().
 	_targetOptions.emplace_back(0, u"All targets"_q);
@@ -213,6 +230,10 @@ void ActivityView::refreshStats() {
 		? QString::number(stats.failedCount)
 		: u"–"_q;
 	_failedCount = stats.failedCount;
+	_deletedTile = (stats.deletedCount > 0)
+		? QString::number(stats.deletedCount)
+		: u"–"_q;
+	_deletedCount = stats.deletedCount;
 
 	// Target filter options: all monitored targets plus any target that
 	// has downloads. Keep the current selection if it survives rebuild.
@@ -268,6 +289,8 @@ void ActivityView::loadPage() {
 	case 2: filter.status = int(MonitorFileStatus::done); break;
 	case 3: filter.status = int(MonitorFileStatus::failed); break;
 	case 4: filter.minVersion = 2; break;
+	case 5: filter.deletedOnly = true; break;
+	case 6: filter.duplicateOnly = true; break;
 	default: break;
 	}
 
@@ -305,19 +328,57 @@ void ActivityView::loadPage() {
 				userId,
 				row.peerId,
 				row.messageId);
+			auto maxRealVersion = 0;
 			for (const auto &version : versions) {
+				const auto isMarker = (version.status == int(MonitorFileStatus::skipped))
+					&& version.filePath.empty();
+				const auto isDuplicate = (version.status == int(MonitorFileStatus::skipped))
+					&& !version.filePath.empty();
 				auto line = VersionRow();
 				line.fakeId = version.fakeId;
-				line.name = QFileInfo(
-					QString::fromStdString(version.filePath)).fileName();
-				line.meta = u"v%1 · %2"_q
-					.arg(version.version)
-					.arg(MonitorFormatBytes(version.fileSize));
-				line.done = (version.status == int(MonitorFileStatus::done));
-				line.status = StatusText(version, &line.statusColor);
 				line.path = QString::fromStdString(version.filePath);
+				line.name = isMarker
+					? u"(media not archived)"_q
+					: QFileInfo(line.path).fileName();
+				if (isMarker || isDuplicate) {
+					// The stored errorInfo is the human-readable note
+					// ("duplicate of #A" / "not archived: oversize").
+					line.meta = QString::fromStdString(version.errorInfo);
+				} else {
+					line.meta = u"v%1 · %2"_q
+						.arg(version.version)
+						.arg(MonitorFormatBytes(version.fileSize));
+					maxRealVersion = std::max(maxRealVersion, version.version);
+				}
+				line.done = (version.status == int(MonitorFileStatus::done))
+					|| (isDuplicate && QFileInfo::exists(line.path));
+				line.status = StatusText(version, &line.statusColor);
+				line.deletedDate = version.deletedDate;
+				line.duplicate = isDuplicate;
+				line.marker = isMarker;
+				if (!version.caption.empty() && group.caption.isEmpty()) {
+					group.caption = QString::fromStdString(version.caption);
+				}
 				group.rows.push_back(std::move(line));
 			}
+			// In a multi-version group every archived version below the
+			// latest is the one that disappeared from the chat - the
+			// whole point of the archive. Label it with what replaced
+			// it; deletion timestamps win over the replaced note.
+			for (auto i = 0; i < int(group.rows.size()); ++i) {
+				const auto &version = versions[i];
+				const auto replacedOut = (maxRealVersion > 1)
+					&& (version.version < maxRealVersion)
+					&& !group.rows[i].marker
+					&& !group.rows[i].duplicate;
+				if (replacedOut && group.rows[i].deletedDate == 0) {
+					group.rows[i].superseded = true;
+					group.rows[i].status = u"Replaced by v%1"_q
+						.arg(version.version + 1);
+					group.rows[i].statusColor = kStatusPending;
+				}
+			}
+			group.maxRealVersion = maxRealVersion;
 			group.header = MonitorPeerName(_controller, row.peerId)
 				+ u"  ·  #%1"_q.arg(row.messageId);
 			current = std::move(group);
@@ -325,6 +386,24 @@ void ActivityView::loadPage() {
 		if (current.has_value()) {
 			_groups.push_back(std::move(*current));
 		}
+	}
+	if (_statusFilter == 5) {
+		// Deleted view: the interesting order is by deletion time, not
+		// by download time. In-memory reorder of the loaded groups
+		// (pagination stays insert-ordered across pages).
+		const auto latestDeletion = [](const Group &group) {
+			auto latest = 0;
+			for (const auto &row : group.rows) {
+				latest = std::max(latest, row.deletedDate);
+			}
+			return latest;
+		};
+		std::stable_sort(
+			_groups.begin(),
+			_groups.end(),
+			[&](const Group &a, const Group &b) {
+				return latestDeletion(a) > latestDeletion(b);
+			});
 	}
 	resizeToWidth(width());
 	update();
@@ -369,7 +448,11 @@ int ActivityView::resizeGetHeight(int newWidth) {
 	auto y = TilesHeight() + FiltersHeight();
 	for (auto &group : _groups) {
 		group.top = y;
+		group.captionHeight = group.caption.isEmpty()
+			? 0
+			: VersionHeight();
 		group.height = GroupHeaderHeight()
+			+ group.captionHeight
 			+ int(group.rows.size()) * VersionHeight()
 			+ GroupPad();
 		y += group.height;
@@ -384,12 +467,13 @@ void ActivityView::paintEvent(QPaintEvent *e) {
 	const auto w = width();
 
 	// Tiles row.
-	const auto tileWidth = w / 4;
+	const auto tileWidth = w / 5;
 	const auto captions = {
 		u"Active / Queue"_q,
 		u"Today"_q,
 		u"Total"_q,
 		u"Failed"_q,
+		u"Deleted"_q,
 	};
 	const auto snap = AyuFeatures::Monitor::SnapshotQueue();
 	const auto activeTile = u"%1 / %2 · queue %3"_q
@@ -401,6 +485,7 @@ void ActivityView::paintEvent(QPaintEvent *e) {
 		_todayTile,
 		_totalTile,
 		_failedTile,
+		_deletedTile,
 	};
 	const auto activePaths = std::set<QString>(
 		snap.activePaths.begin(),
@@ -412,7 +497,7 @@ void ActivityView::paintEvent(QPaintEvent *e) {
 	const auto tileGap = style::ConvertScale(4);
 	const auto tileTop = (TilesHeight() - valueH - tileGap - captionH) / 2;
 	const auto tileBlock = valueH + tileGap + captionH;
-	for (auto i = 0; i != 4; ++i, ++captionIt, ++valueIt) {
+	for (auto i = 0; i != 5; ++i, ++captionIt, ++valueIt) {
 		const auto left = i * tileWidth;
 		p.setFont(st::semiboldFont);
 		if (i == 0 && snap.active > 0) {
@@ -556,27 +641,46 @@ void ActivityView::paintEvent(QPaintEvent *e) {
 			group.top + GroupHeaderHeight() / 2 + st::semiboldFont->height / 2
 				- st::semiboldFont->descent,
 			group.header);
-		if (group.rows.size() > 1) {
+		if (group.maxRealVersion > 1) {
+			// The archive exists because something disappeared: state
+			// how many times the media was replaced up front.
 			p.setFont(st::normalFont);
 			p.setPen(st::windowSubTextFg);
-			const auto count = u"%1 versions"_q.arg(group.rows.size());
+			const auto chain = u"replaced %1×"_q
+				.arg(group.maxRealVersion - 1);
 			p.drawText(
-				w - RightMargin() - versionMetrics.horizontalAdvance(count),
+				w - RightMargin() - versionMetrics.horizontalAdvance(chain),
 				group.top + GroupHeaderHeight() / 2 + st::normalFont->height / 2
 					- st::normalFont->descent,
-				count);
+				chain);
 		}
 
 		auto rowY = group.top + GroupHeaderHeight();
+		if (group.captionHeight > 0) {
+			// Deletion context kept next to the rows it belongs to.
+			p.setFont(st::normalFont);
+			p.setPen(st::windowSubTextFg);
+			const auto captionWidth = w - listLeft - RightMargin();
+			const auto elidedCaption = versionMetrics
+				.elidedText(group.caption, Qt::ElideRight, captionWidth);
+			p.drawText(
+				listLeft,
+				rowY + VersionHeight() / 2 + st::normalFont->height / 2
+					- st::normalFont->descent,
+				elidedCaption);
+			rowY += group.captionHeight;
+		}
 		for (const auto &row : group.rows) {
-			const auto downloading = activePaths.contains(row.path);
+			const auto downloading = !row.marker
+				&& !row.duplicate
+				&& activePaths.contains(row.path);
 			const auto status = downloading ? u"Downloading"_q : row.status;
 			const auto statusColor = downloading
 				? int(kStatusPending)
 				: row.statusColor;
 			const auto dotColor = (statusColor == kStatusDone)
 				? st::windowActiveTextFg
-				: (statusColor == kStatusFailed)
+				: (statusColor == kStatusFailed || statusColor == kStatusDeleted)
 				? st::boxTextFgError
 				: st::windowSubTextFg;
 			p.setPen(Qt::NoPen);
@@ -610,7 +714,11 @@ void ActivityView::paintEvent(QPaintEvent *e) {
 				rowY + VersionHeight() / 2 + st::normalFont->height / 2
 					- st::normalFont->descent,
 				meta);
-			p.setPen(downloading ? st::windowActiveTextFg : p.pen());
+			p.setPen(downloading
+				? st::windowActiveTextFg
+				: (statusColor == kStatusDeleted)
+				? st::boxTextFgError
+				: p.pen());
 			p.drawText(
 				w - RightMargin() - statusWidth,
 				rowY + VersionHeight() / 2 + st::normalFont->height / 2
@@ -650,9 +758,15 @@ std::optional<std::pair<int, int>> ActivityView::hitVersionRow(QPoint pos) const
 		if (pos.y() >= group.top + group.height) {
 			continue;
 		}
-		const auto raw = pos.y() - group.top - GroupHeaderHeight();
+		const auto inHeader = pos.y() - group.top < GroupHeaderHeight();
+		if (inHeader) {
+			// The header is the shortcut for the lost version.
+			return std::make_pair(g, -1);
+		}
+		const auto raw = pos.y() - group.top - GroupHeaderHeight()
+			- group.captionHeight;
 		if (raw < 0) {
-			// The click landed on the group header.
+			// The click landed on the caption context line.
 			return std::nullopt;
 		}
 		const auto index = raw / VersionHeight();
@@ -664,21 +778,47 @@ std::optional<std::pair<int, int>> ActivityView::hitVersionRow(QPoint pos) const
 	return std::nullopt;
 }
 
-void ActivityView::showFileMenu(QPoint globalPos, const VersionRow &row) {
-	if (!row.done || !QFileInfo::exists(row.path)) {
-		return;
-	}
+void ActivityView::showFileMenu(
+		QPoint globalPos,
+		const VersionRow &row,
+		const Group &group) {
 	_menu = base::make_unique_q<Ui::PopupMenu>(
 		this,
 		st::popupMenuWithIcons);
-	_menu->addAction(u"Open"_q, [=] {
-		QDesktopServices::openUrl(QUrl::fromLocalFile(row.path));
-	});
-	_menu->addAction(
-		tr::lng_context_show_in_folder(tr::now),
-		[=] {
-			File::ShowInFolder(row.path);
+	if (row.done && QFileInfo::exists(row.path)) {
+		_menu->addAction(u"Open"_q, [=] {
+			QDesktopServices::openUrl(QUrl::fromLocalFile(row.path));
 		});
+		_menu->addAction(
+			tr::lng_context_show_in_folder(tr::now),
+			[=] {
+				File::ShowInFolder(row.path);
+			});
+	}
+	// Jump to the message position in the chat: the id anchor still
+	// fetches the surrounding history even after the message itself
+	// is gone, which answers "what was the context".
+	const auto controller = _controller;
+	const auto barePeerId = group.peerId;
+	const auto msgId = MsgId(group.messageId);
+	_menu->addAction(u"Show in chat"_q, [=] {
+		auto &data = controller->session().data();
+		// Monitor stores the bare peer id without the chat type shift.
+		const auto candidates = {
+			peerFromChannel(ChannelId(barePeerId)),
+			peerFromChat(ChatId(barePeerId)),
+			peerFromUser(UserId(barePeerId)),
+		};
+		for (const auto &candidate : candidates) {
+			if (data.peerLoaded(candidate)) {
+				controller->showPeerHistory(
+					candidate,
+					Window::SectionShow::Way::Forward,
+					msgId);
+				return;
+			}
+		}
+	}, &st::menuIconShowInChat);
 	_menu->popup(globalPos);
 }
 
@@ -790,15 +930,21 @@ void ActivityView::mousePressEvent(QMouseEvent *e) {
 	const auto globalPos = e->globalPos();
 	const auto chipY = TilesHeight() + (FiltersHeight() - ChipHeight()) / 2;
 	if (pos.y() < TilesHeight()) {
-		// The failed tile filters the list to failed entries.
-		if (_failedCount > 0 && pos.x() >= (width() / 4) * 3) {
-			_statusFilter = 3;
+		// The failed/deleted tiles filter the list to their entries.
+		const auto tileWidth = width() / 5;
+		const auto applyStatus = [=](int status) {
+			_statusFilter = status;
 			_groups.clear();
 			_groupedMessages.clear();
 			_oldestFakeId = 0;
 			_endReached = false;
 			loadPage();
 			_scrollToTop();
+		};
+		if (_failedCount > 0 && pos.x() >= tileWidth * 3 && pos.x() < tileWidth * 4) {
+			applyStatus(3);
+		} else if (_deletedCount > 0 && pos.x() >= tileWidth * 4) {
+			applyStatus(5);
 		}
 		return;
 	}
@@ -835,10 +981,27 @@ void ActivityView::mousePressEvent(QMouseEvent *e) {
 		return;
 	}
 	const auto hit = hitVersionRow(pos);
-	if (hit.has_value()) {
-		const auto [groupIndex, rowIndex] = *hit;
-		showFileMenu(globalPos, _groups[groupIndex].rows[rowIndex]);
+	if (!hit.has_value()) {
+		return;
 	}
+	const auto [groupIndex, rowIndex] = *hit;
+	const auto &group = _groups[groupIndex];
+	if (rowIndex < 0) {
+		// Group header: open the OLDEST archived version - the one that
+		// disappeared from the chat is the whole point of the archive;
+		// the current version is still visible in the chat itself.
+		for (const auto &row : group.rows) {
+			if (!row.marker
+				&& !row.duplicate
+				&& row.done
+				&& QFileInfo::exists(row.path)) {
+				QDesktopServices::openUrl(QUrl::fromLocalFile(row.path));
+				break;
+			}
+		}
+		return;
+	}
+	showFileMenu(globalPos, group.rows[rowIndex], group);
 }
 
 } // namespace MonitorCenter

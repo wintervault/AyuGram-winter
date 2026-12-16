@@ -172,6 +172,12 @@ public:
 	std::string errorInfo;
 	int date;
 	int downloadedDate;
+	// 0 = the message is alive; set when a delete event arrives for the
+	// message (all its rows share the timestamp).
+	int deletedDate = 0;
+	// Short caption excerpt kept as deletion context (see
+	// TruncateCaption); empty for rows created before deletions.
+	std::string caption;
 };
 
 class MonitorEvent
@@ -193,6 +199,8 @@ struct MonitorFileFilter
 	std::string type;    // empty = any type
 	int status = -1;     // -1 = any status
 	int minVersion = 0;  // 0 = any version
+	bool deletedOnly = false;   // rows with deletedDate > 0
+	bool duplicateOnly = false; // duplicate rows (skipped + a file path)
 };
 
 struct MonitorFilePage
@@ -221,5 +229,6 @@ struct MonitorGlobalStats
 	int64 todayBytes = 0;
 	int totalCount = 0;
 	int64 totalBytes = 0;
+	int deletedCount = 0;
 	int failedCount = 0;
 };

@@ -370,6 +370,65 @@ void AppendSkipEvent(
 	AppendEvent(userId, level, u"skip"_q, peerId, messageId, text);
 }
 
+// Why EnsureMediaDownloaded returned without starting anything; the
+// delete hook turns it into the marker row's errorInfo.
+enum class EnsureResult {
+	NotMonitored,
+	NoMedia,
+	// A row exists for this message (or a task just started for it).
+	Archived,
+	// The media is archived from another message of this one.
+	Duplicate,
+	SkippedGlobalType,
+	SkippedTargetType,
+	SkippedPhotoSize,
+	SkippedOversize,
+	SkippedLowDisk,
+	InternalError,
+};
+
+// A short caption excerpt kept next to the rows as deletion context:
+// enough to recognize the message, not a text archive (AyuGram's deleted
+// message viewer owns the full text).
+[[nodiscard]] std::string TruncateCaption(not_null<HistoryItem*> item) {
+	constexpr auto kCaptionLimit = 256;
+	auto text = item->originalText().text.simplified();
+	if (text.size() > kCaptionLimit) {
+		text = text.left(kCaptionLimit);
+		// Don't leave a lone high surrogate behind (surrogate-pair
+		// chopping rule from SanitizeSegment).
+		while (!text.isEmpty()
+			&& QChar::isHighSurrogate(text[text.size() - 1].unicode())) {
+			text.chop(1);
+		}
+		text += u"…"_q;
+	}
+	return text.toStdString();
+}
+
+[[nodiscard]] QString DeleteReasonName(DeleteReason reason) {
+	return (reason == DeleteReason::Ttl) ? u"ttl"_q : u"deleted"_q;
+}
+
+[[nodiscard]] std::string MarkerErrorInfo(EnsureResult result) {
+	switch (result) {
+	case EnsureResult::SkippedGlobalType:
+		return "not archived: type disabled";
+	case EnsureResult::SkippedTargetType:
+		return "not archived: target type filter";
+	case EnsureResult::SkippedPhotoSize:
+		return "not archived: no valid photo size";
+	case EnsureResult::SkippedOversize:
+		return "not archived: oversize";
+	case EnsureResult::SkippedLowDisk:
+		return "not archived: low disk space";
+	case EnsureResult::InternalError:
+		return "not archived: internal error";
+	default:
+		return "not archived";
+	}
+}
+
 [[nodiscard]] std::optional<PendingMedia> ExtractMedia(
 		not_null<HistoryItem*> item) {
 	const auto media = item->media();
@@ -524,13 +583,13 @@ void AppendSkipEvent(
 	return dirPart + segments.back();
 }
 
-void EnsureMediaDownloaded(not_null<HistoryItem*> item) {
+EnsureResult EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 	if (!IsMonitored(item)) {
-		return;
+		return EnsureResult::NotMonitored;
 	}
 	const auto pending = ExtractMedia(item);
 	if (!pending.has_value()) {
-		return;
+		return EnsureResult::NoMedia;
 	}
 	const auto &media = *pending;
 	const auto &settings = AyuSettings::getInstance();
@@ -543,7 +602,7 @@ void EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 
 	if (!TypeAllowed(media.type)) {
 		// Global toggles are visible in the settings, no event spam.
-		return;
+		return EnsureResult::SkippedGlobalType;
 	}
 	if (!TargetAllowsType(userId, peerId, item->topicRootId().bare, media.type)) {
 		AppendSkipEvent(
@@ -554,7 +613,7 @@ void EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 			msgId,
 			u"target-type"_q,
 			u"type not allowed by target: %1"_q.arg(TypeName(media.type)));
-		return;
+		return EnsureResult::SkippedTargetType;
 	}
 
 	auto photoSize = std::optional<Data::PhotoSize>();
@@ -569,7 +628,7 @@ void EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 				msgId,
 				u"error-photo-size"_q,
 				u"no valid photo size"_q);
-			return;
+			return EnsureResult::SkippedPhotoSize;
 		}
 	}
 
@@ -586,7 +645,7 @@ void EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 			msgId,
 			u"oversize"_q,
 			u"oversize: %1"_q.arg(expectedSize));
-		return;
+		return EnsureResult::SkippedOversize;
 	}
 
 	const auto minFreeBytes = int64(settings.monitorMinDiskSpaceMB()) * 1024 * 1024;
@@ -606,7 +665,7 @@ void EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 				msgId,
 				u"low-disk"_q,
 				u"low disk space: %1 MB free"_q.arg(available / (1024 * 1024)));
-			return;
+			return EnsureResult::SkippedLowDisk;
 		}
 	}
 
@@ -629,9 +688,49 @@ void EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 			&& rowInfo.size() != existing->fileSize) {
 			sizeMismatch = true;
 		}
+		// The media is archived from another message: record this
+		// appearance as a duplicate row pointing at the first-seen
+		// file, so "x expected, x-n on disk" is answerable. The row
+		// never downloads - the file already exists.
+		if (status == int(MonitorFileStatus::done)
+			&& !fileMissing
+			&& existing->messageId != msgId) {
+			if (!AyuDatabase::Monitor::hasMonitorDuplicateRow(
+					userId,
+					media.mediaId,
+					typeName,
+					msgId)) {
+				auto dup = MonitorFile();
+				dup.userId = userId;
+				dup.mediaId = media.mediaId;
+				dup.peerId = peerId;
+				dup.topicId = item->topicRootId().bare;
+				dup.messageId = msgId;
+				dup.version = 0;
+				dup.type = typeName;
+				dup.filePath = existing->filePath;
+				dup.fileSize = existing->fileSize;
+				dup.status = int(MonitorFileStatus::skipped);
+				dup.errorInfo = "duplicate of #"
+					+ std::to_string(existing->messageId);
+				dup.date = item->date();
+				dup.downloadedDate = base::unixtime::now();
+				AyuDatabase::Monitor::addMonitorFile(dup);
+				AppendEvent(
+					userId,
+					0,
+					u"duplicate"_q,
+					peerId,
+					msgId,
+					u"duplicate: %1 (first seen in #%2)"_q
+						.arg(rowInfo.fileName())
+						.arg(existing->messageId));
+			}
+			return EnsureResult::Duplicate;
+		}
 		const auto fileGone = fileMissing || sizeMismatch;
 		if (status != int(MonitorFileStatus::failed) && !fileGone) {
-			return;
+			return EnsureResult::Archived;
 		}
 		// A vanished done-file is an explicit external action (the user
 		// removed the file), retry it right away. A size mismatch, on
@@ -642,14 +741,14 @@ void EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 		// every edit event.
 		if ((status == int(MonitorFileStatus::failed) || sizeMismatch)
 			&& base::unixtime::now() - existing->downloadedDate < kFailedRetryCooldownSec) {
-			return;
+			return EnsureResult::Archived;
 		}
 		// Another task for this exact file may be active or queued
 		// (same path via a second account or a non-unique template).
 		// Bailing BEFORE touching the row keeps it failed: a pending
 		// row with no task behind it would be stuck until restart.
 		if (HasTaskForPath(rowPath)) {
-			return;
+			return EnsureResult::Archived;
 		}
 		// The file (or its whole directory) may have been removed while
 		// the record still says done: recreate the directory or the
@@ -671,12 +770,12 @@ void EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 				msgId,
 				u"error-version-query"_q,
 				u"version query failed"_q);
-			return;
+			return EnsureResult::InternalError;
 		}
 		const auto version = *latestVersion + 1;
 		auto path = BuildFilePath(item, version);
 		if (path.isEmpty()) {
-			return;
+			return EnsureResult::InternalError;
 		}
 		// A template without a unique variable can map different
 		// messages to the same path; never overwrite an existing
@@ -708,12 +807,12 @@ void EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 				msgId,
 				u"error-mkpath"_q,
 				u"mkpath failed: %1"_q.arg(dir));
-			return;
+			return EnsureResult::InternalError;
 		}
 		// Same-path collision guard before the row exists: a pending
 		// row with no task behind it would be stuck until restart.
 		if (HasTaskForPath(path)) {
-			return;
+			return EnsureResult::InternalError;
 		}
 		auto fresh = MonitorFile();
 		fresh.userId = userId;
@@ -738,7 +837,7 @@ void EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 				msgId,
 				u"error-db-insert"_q,
 				u"db insert failed"_q);
-			return;
+			return EnsureResult::InternalError;
 		}
 		fresh.fakeId = rowId.value();
 		row = std::move(fresh);
@@ -783,6 +882,7 @@ void EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 	} else {
 		EnqueuePhotoDownload(session, media.photo, *photoSize, origin, path, finish);
 	}
+	return EnsureResult::Archived;
 }
 
 } // namespace
@@ -818,8 +918,71 @@ void HandleEditPostApply(not_null<HistoryItem*> item) {
 	EnsureMediaDownloaded(item);
 }
 
-void HandleItemDeleted(not_null<HistoryItem*> item) {
-	EnsureMediaDownloaded(item);
+void HandleItemDeleted(
+		not_null<HistoryItem*> item,
+		DeleteReason reason) {
+	if (!IsMonitored(item)) {
+		return;
+	}
+	// Capture the media first (existing behavior), then record the
+	// deletion itself so the timeline can answer "when was it deleted
+	// and in what context".
+	const auto result = EnsureMediaDownloaded(item);
+	const auto session = &item->history()->session();
+	const auto userId = session->userId().bare & PeerId::kChatTypeMask;
+	const auto peerId = item->history()->peer->id.value & PeerId::kChatTypeMask;
+	const auto msgId = item->id.bare;
+	const auto caption = TruncateCaption(item);
+	const auto now = base::unixtime::now();
+	const auto hasRows = AyuDatabase::Monitor::hasMonitorMessageRows(
+		userId,
+		peerId,
+		msgId);
+	if (hasRows) {
+		// Stamp every row of the message (all versions, duplicates) with
+		// the deletion time and the caption excerpt - one UPDATE.
+		AyuDatabase::Monitor::markMonitorFilesDeleted(
+			userId,
+			peerId,
+			msgId,
+			now,
+			caption);
+	} else {
+		// The message carried media but nothing was archived from it:
+		// leave a marker row, or the deletion would leave no trace at
+		// all in the timeline.
+		const auto pending = ExtractMedia(item);
+		if (pending.has_value()) {
+			auto marker = MonitorFile();
+			marker.userId = userId;
+			marker.mediaId = pending->mediaId;
+			marker.peerId = peerId;
+			marker.topicId = item->topicRootId().bare;
+			marker.messageId = msgId;
+			marker.version = 0;
+			marker.type = TypeName(pending->type).toStdString();
+			marker.filePath = std::string();
+			marker.fileSize = 0;
+			marker.status = int(MonitorFileStatus::skipped);
+			marker.errorInfo = MarkerErrorInfo(result);
+			marker.date = item->date();
+			marker.downloadedDate = now;
+			marker.deletedDate = now;
+			marker.caption = caption;
+			AyuDatabase::Monitor::addMonitorFile(marker);
+		}
+	}
+	AppendEvent(
+		userId,
+		1,
+		u"delete"_q,
+		peerId,
+		msgId,
+		u"deleted (%1)%2"_q
+			.arg(DeleteReasonName(reason))
+			.arg(caption.empty()
+				? QString()
+				: u": %1"_q.arg(QString::fromStdString(caption))));
 }
 
 } // namespace AyuFeatures::Monitor

@@ -86,6 +86,22 @@ void addMonitorEvent(const MonitorEvent &event);
 std::vector<MonitorEvent> getMonitorEvents(ID userId, int limit);
 void failPendingMonitorFiles(ID userId);
 
+// Stamp every row of the message with the deletion time and the caption
+// excerpt (single UPDATE). The caller checks hasMonitorMessageRows first:
+// no rows means the message may need a deletion marker row instead.
+void markMonitorFilesDeleted(
+	ID userId,
+	ID peerId,
+	int messageId,
+	int deletedDate,
+	const std::string &caption);
+bool hasMonitorMessageRows(ID userId, ID peerId, int messageId);
+bool hasMonitorDuplicateRow(
+	ID userId,
+	ID mediaId,
+	const std::string &type,
+	int messageId);
+
 }
 
 }

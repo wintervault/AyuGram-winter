@@ -55,12 +55,21 @@ private:
 		int statusColor = 0; // palette role index, see kStatus* constants
 		bool done = false;
 		QString path;
+		// v1.4 badges: deleted / duplicate / marker rows and the
+		// superseded versions of an edited message.
+		int deletedDate = 0;
+		bool duplicate = false;
+		bool marker = false;
+		bool superseded = false;
 	};
 
 	struct Group {
 		long long peerId = 0;
 		int messageId = 0;
 		QString header;
+		QString caption;      // deletion context excerpt, one line
+		int captionHeight = 0;
+		int maxRealVersion = 0; // 0/1 = single version, >1 = edit chain
 		std::vector<VersionRow> rows;
 		int top = 0;
 		int height = 0;
@@ -71,7 +80,7 @@ private:
 	void refreshFinishedRows(const std::vector<QString> &finished);
 	void flushFinishedPending();
 	std::optional<std::pair<int, int>> hitVersionRow(QPoint pos) const;
-	void showFileMenu(QPoint globalPos, const VersionRow &row);
+	void showFileMenu(QPoint globalPos, const VersionRow &row, const Group &group);
 	void showFilterMenu(int chipIndex, QPoint globalPos);
 	void clearHistory();
 
@@ -82,6 +91,8 @@ private:
 	QString _totalTile;
 	QString _failedTile;
 	int _failedCount = 0;
+	QString _deletedTile;
+	int _deletedCount = 0;
 
 	// Filters (0 = all targets / all types / all statuses).
 	std::vector<std::pair<long long, QString>> _targetOptions;

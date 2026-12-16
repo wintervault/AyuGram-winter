@@ -10,6 +10,7 @@
 #include "mainwidget.h"
 #include "mainwindow.h"
 #include "api/api_attached_stickers.h"
+#include "ayu/data/ayu_database.h"
 #include "ayu/data/messages_storage.h"
 #include "ayu/ui/message_history/history_section.h"
 #include "base/call_delayed.h"
@@ -57,6 +58,8 @@
 
 #include <QtGui/QClipboard>
 #include <QtWidgets/QApplication>
+#include <QDesktopServices>
+#include <QUrl>
 
 namespace MessageHistory {
 namespace {
@@ -811,6 +814,9 @@ void InnerWidget::addMessages(Direction direction, const std::vector<AyuMessageB
 			if (sentDate) {
 				_itemDates.emplace(item->data(), sentDate);
 			}
+			// AyuGram winter monitor: remember the real message id for
+			// the jump and archived-media context actions.
+			_itemRealIds.emplace(item->data(), message.messageId);
 			_messageIds.emplace(id);
 			_itemsByData.emplace(item->data(), item.get());
 			addToItems.push_back(std::move(item));
@@ -1336,6 +1342,43 @@ void InnerWidget::showContextMenu(QContextMenuEvent *e, bool showFromTouch) {
 										 copyContextText(itemId);
 									 },
 									 &st::menuIconCopy);
+				}
+			}
+		}
+
+		// AyuGram winter monitor: jump back to the chat position (the
+		// id anchor fetches the surrounding history even after the
+		// message is gone) and open the archived media, if the monitor
+		// archived any from this message.
+		if (item) {
+			const auto realIdIt = _itemRealIds.find(item);
+			if (realIdIt != end(_itemRealIds)) {
+				const auto realId = realIdIt->second;
+				const auto controller = _controller;
+				const auto peer = _peer;
+				_menu->addAction(u"Show in chat"_q, [=] {
+					controller->showPeerHistory(
+						peer,
+						Window::SectionShow::Way::Forward,
+						realId);
+				}, &st::menuIconShowInChat);
+				const auto userId = session().userId().bare
+					& PeerId::kChatTypeMask;
+				const auto peerId = peer->id.value & PeerId::kChatTypeMask;
+				const auto files = AyuDatabase::Monitor::getMonitorVersions(
+					userId,
+					peerId,
+					int(realId.bare));
+				for (const auto &file : files) {
+					if (file.status == int(MonitorFileStatus::done)
+						&& !file.filePath.empty()) {
+						const auto path = QString::fromStdString(file.filePath);
+						_menu->addAction(u"Open archived media"_q, [=] {
+							QDesktopServices::openUrl(
+								QUrl::fromLocalFile(path));
+						}, &st::menuIconShowInFolder);
+						break;
+					}
 				}
 			}
 		}

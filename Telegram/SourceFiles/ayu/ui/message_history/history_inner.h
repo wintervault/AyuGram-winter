@@ -277,6 +277,9 @@ private:
 	std::set<uint64> _messageIds;
 	std::map<not_null<const HistoryItem*>, not_null<Element*>> _itemsByData;
 	base::flat_map<not_null<const HistoryItem*>, TimeId> _itemDates;
+	// AyuGram winter monitor: fake items carry generated ids; this maps
+	// them back to the real message id for jump/archived-media actions.
+	base::flat_map<not_null<const HistoryItem*>, MsgId> _itemRealIds;
 	base::flat_set<FullMsgId> _animatedStickersPlayed;
 	base::flat_map<not_null<PeerData*>, Ui::PeerUserpicView> _userpics;
 	base::flat_map<not_null<PeerData*>, Ui::PeerUserpicView> _userpicsCache;

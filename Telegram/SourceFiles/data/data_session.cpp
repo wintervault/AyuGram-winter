@@ -3278,7 +3278,9 @@ void Session::checkTTLs() {
 	auto toDestroy = std::vector<not_null<HistoryItem*>>();
 	for (const auto &item : expired) {
 		// AyuGram monitor: capture media before destroy
-		AyuFeatures::Monitor::HandleItemDeleted(item);
+		AyuFeatures::Monitor::HandleItemDeleted(
+			item,
+			AyuFeatures::Monitor::DeleteReason::Ttl);
 		if (isMessageSavable(item)) {
 			processMessageDelete(item);
 		} else {
@@ -3416,7 +3418,9 @@ void Session::processMessagesDeleted(
 			const auto item = i->second;
 			const auto history = item->history();
 			// AyuGram monitor: capture media before destroy
-			AyuFeatures::Monitor::HandleItemDeleted(item);
+			AyuFeatures::Monitor::HandleItemDeleted(
+				item,
+				AyuFeatures::Monitor::DeleteReason::Deleted);
 			if (isMessageSavable(item)) {
 				processMessageDelete(item);
 			} else {
@@ -3447,7 +3451,9 @@ void Session::processNonChannelMessagesDeleted(const QVector<MTPint> &data) {
 		if (const auto item = nonChannelMessage(messageId.v)) {
 			const auto history = item->history();
 			// AyuGram monitor: capture media before destroy
-			AyuFeatures::Monitor::HandleItemDeleted(item);
+			AyuFeatures::Monitor::HandleItemDeleted(
+				item,
+				AyuFeatures::Monitor::DeleteReason::Deleted);
 			if (isMessageSavable(item)) {
 				processMessageDelete(item);
 			} else {
