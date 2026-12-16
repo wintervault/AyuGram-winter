@@ -74,6 +74,15 @@ QString ResolveSaveRoot() {
 	return root;
 }
 
+bool IsUnderSaveRoot(const QString &path) {
+	const auto root = ResolveSaveRoot();
+#ifdef Q_OS_WIN
+	return path.startsWith(root, Qt::CaseInsensitive);
+#else
+	return path.startsWith(root);
+#endif
+}
+
 QString DefaultNameTemplate() {
 	return u"{chat_title}\\{topic}\\{yyyy-MM-dd}\\{time}_{orig_name}"_q;
 }
@@ -439,7 +448,7 @@ enum class EnsureResult {
 [[nodiscard]] bool MoveIntoDeleted(MonitorFile &row) {
 	const auto root = ResolveSaveRoot();
 	const auto path = QString::fromStdString(row.filePath);
-	if (path.isEmpty() || !path.startsWith(root)) {
+	if (path.isEmpty() || !IsUnderSaveRoot(path)) {
 		return false;
 	}
 	const auto marker = u"(DEL)/"_q;
@@ -599,6 +608,12 @@ void MoveMessageFilesIntoDeleted(ID userId, ID peerId, int messageId) {
 		if (!segment.isEmpty()) {
 			segments.push_back(segment);
 		}
+	}
+	// The mirror-tree folder name is reserved: a chat literally named
+	// "(DEL)" (or a template starting with it) would land live files
+	// inside the deleted tree and confuse the move idempotence check.
+	if (!segments.isEmpty() && segments.front() == u"(DEL)"_q) {
+		segments.front() = u"_(DEL)"_q;
 	}
 	if (segments.isEmpty()) {
 		return QString();

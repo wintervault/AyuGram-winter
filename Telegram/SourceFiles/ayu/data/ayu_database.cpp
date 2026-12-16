@@ -1174,8 +1174,9 @@ bool hasMonitorDuplicateRow(
 		int messageId) {
 	try {
 		// Duplicate rows: skipped status with a path pointing at the
-		// first-seen file. Markers (skipped, empty path) never match:
-		// they carry no mediaId of their own.
+		// first-seen file. Markers never collide here: the WHERE also
+		// matches on this message, and markers belong to messages that
+		// were deleted without any archive - they are not re-triggered.
 		auto rows = storage.get_all<MonitorFile>(
 			where(
 				c(&MonitorFile::userId) == userId &&

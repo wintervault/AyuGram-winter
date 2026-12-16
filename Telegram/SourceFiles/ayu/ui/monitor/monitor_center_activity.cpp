@@ -9,6 +9,7 @@
 #include "ayu/data/ayu_database.h"
 #include "ayu/data/entities.h"
 #include "ayu/features/monitor/monitor_queue.h"
+#include "ayu/features/monitor/monitor_report.h"
 #include "ayu/ui/monitor/monitor_center.h"
 #include "base/unixtime.h"
 #include "base/unique_qptr.h"
@@ -89,6 +90,13 @@ constexpr auto kStatusDeleted = 3;
 
 [[nodiscard]] QString StatusText(const MonitorFile &file, int *color) {
 	if (file.status == int(MonitorFileStatus::skipped)) {
+		if (file.deletedDate > 0) {
+			// A deleted duplicate still shows its deletion moment (and
+			// markers carry the stamp from creation); the kind of the
+			// row stays readable in its name/meta.
+			*color = kStatusDeleted;
+			return u"Del %1"_q.arg(TimeText(file.deletedDate));
+		}
 		// Bookkeeping rows: duplicates point at the first-seen file,
 		// markers carry no file at all.
 		*color = kStatusPending;
@@ -191,7 +199,7 @@ ActivityView::ActivityView(
 				finished.begin(),
 				finished.end());
 			if (!_statsFlushTimer.isActive()) {
-				_statsFlushTimer.start();
+				_statsFlushTimer.start(250);
 			}
 		}
 		// Keep unconditional: the queue tile reads fresh counts here
@@ -442,9 +450,20 @@ void ActivityView::refreshFinishedRows(
 			row.meta = u"v%1 · %2"_q
 				.arg(fresh->version)
 				.arg(MonitorFormatBytes(fresh->fileSize));
-			if (row.superseded && fresh->deletedDate == 0) {
-				// The "what replaced it" note matters more than the
-				// fresh download timestamp.
+			// The message may have been edited into a newer version
+			// while this download was running: derive the replaced-out
+			// state from the DB instead of trusting the stale flag.
+			const auto latest = AyuDatabase::Monitor::getLatestFileVersion(
+				userId,
+				fresh->peerId,
+				fresh->messageId);
+			if (latest.has_value() && *latest > group.maxRealVersion) {
+				group.maxRealVersion = *latest;
+			}
+			if (latest.has_value()
+				&& *latest > fresh->version
+				&& fresh->deletedDate == 0) {
+				row.superseded = true;
 				row.status = u"Replaced by v%1"_q.arg(fresh->version + 1);
 				row.statusColor = kStatusPending;
 			}
@@ -936,6 +955,8 @@ void ActivityView::clearHistory() {
 		u"Clear"_q,
 		[=] {
 			AyuDatabase::Monitor::clearMonitorFiles(userId);
+			// Keep MONITOR-REPORT.html in step with the cleared list.
+			AyuFeatures::Monitor::ScheduleMonitorReport(userId);
 			if (guard) {
 				guard->resetHistory();
 			}

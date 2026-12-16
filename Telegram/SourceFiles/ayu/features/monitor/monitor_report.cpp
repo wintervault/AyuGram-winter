@@ -276,7 +276,7 @@ h1{font-size:22px;font-weight:650;letter-spacing:-.01em;margin:0}
 		}
 		for (const auto *row : group.rows) {
 			const auto path = QString::fromStdString(row->filePath);
-			const auto rel = path.startsWith(root)
+			const auto rel = IsUnderSaveRoot(path)
 				? path.mid(root.size())
 				: path;
 			const auto name = rel.isEmpty()

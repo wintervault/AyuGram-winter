@@ -24,6 +24,10 @@ enum class DeleteReason {
 
 [[nodiscard]] QString ResolveSaveRoot();
 [[nodiscard]] QString DefaultNameTemplate();
+// Whether the path lives under the current save root. Windows roots
+// compare case-insensitively (the settings dialog may hand back the
+// same folder with different casing), other platforms exactly.
+[[nodiscard]] bool IsUnderSaveRoot(const QString &path);
 void InvalidateTargetsCache();
 
 void SubscribeSession(not_null<Main::Session*> session);
