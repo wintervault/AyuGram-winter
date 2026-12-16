@@ -21,7 +21,9 @@
 #include "rpl/combine.h"
 #include "window/window_controller.h"
 
+#include <algorithm>
 #include <fstream>
+#include <vector>
 #include <QApplication>
 
 using json = nlohmann::json;
@@ -1364,7 +1366,22 @@ void from_json(const nlohmann::json &j, AyuSettings &s) {
 	s._monitorEnabled = j.value("monitorEnabled", defaults._monitorEnabled.current());
 	s._monitorPaused = j.value("monitorPaused", defaults._monitorPaused.current());
 	s._monitorSaveRoot = QString::fromStdString(j.value("monitorSaveRoot", defaults._monitorSaveRoot.current().toStdString()));
-	s._monitorNameTemplate = QString::fromStdString(j.value("monitorNameTemplate", defaults._monitorNameTemplate.current().toStdString()));
+	{
+		auto templateValue = QString::fromStdString(j.value("monitorNameTemplate", defaults._monitorNameTemplate.current().toStdString()));
+		// Templates equal to a shipped default are upgraded with the
+		// app; anything the user customized stays untouched forever.
+		static const auto legacyDefaults = std::vector<QString>{
+			u"{chat_title}\\{yyyy-MM-dd}\\{msg_id}_{orig_name}"_q,
+			u"{chat_title}\\{topic}\\{yyyy-MM-dd}\\{msg_id}_{orig_name}"_q,
+			u"{chat_title}\\{topic}\\{yyyy-MM-dd}\\{time}_{orig_name}"_q,
+		};
+		if (std::any_of(legacyDefaults.begin(), legacyDefaults.end(), [&](const QString &legacy) {
+			return templateValue == legacy;
+		})) {
+			templateValue = defaults._monitorNameTemplate.current();
+		}
+		s._monitorNameTemplate = std::move(templateValue);
+	}
 	s._monitorDownloadPhoto = j.value("monitorDownloadPhoto", defaults._monitorDownloadPhoto.current());
 	s._monitorDownloadVideo = j.value("monitorDownloadVideo", defaults._monitorDownloadVideo.current());
 	s._monitorDownloadVoice = j.value("monitorDownloadVoice", defaults._monitorDownloadVoice.current());
