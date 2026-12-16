@@ -104,6 +104,51 @@ struct PendingMedia {
 	return part.replace(invalid, u"_"_q).trimmed();
 }
 
+// The discussion-group context of a comment message: walk up the
+// reply chain to the auto-forwarded channel post stub and return a
+// folder name like "post12345_Title excerpt". Comments in a channel
+// discussion group all descend from that stub. Returns an empty
+// string for anything else (plain group chatter, a chain whose parent
+// has been unloaded from memory - the file still downloads, only the
+// extra grouping layer is lost) and for chains rooted at a regular
+// message instead of a post stub.
+[[nodiscard]] QString PostFolderForItem(not_null<HistoryItem*> item) {
+	const auto session = &item->history()->session();
+	const auto peerId = item->history()->peer->id;
+	auto current = item;
+	constexpr auto kMaxWalk = 16;
+	for (auto walked = 0; walked < kMaxWalk; ++walked) {
+		const auto replyId = current->replyToId();
+		if (!replyId) {
+			break;
+		}
+		const auto parent = session->data().message(peerId, replyId);
+		if (!parent) {
+			return QString();
+		}
+		current = parent;
+	}
+	// The stub is a forward of the channel post: its sender is the
+	// channel itself, while comments come from users.
+	const auto from = current->from();
+	if (!from || !from->isChannel()) {
+		return QString();
+	}
+	auto title = current->originalText().text.simplified();
+	constexpr auto kTitleLimit = 64;
+	if (title.size() > kTitleLimit) {
+		title = title.left(kTitleLimit);
+		while (!title.isEmpty()
+			&& QChar::isHighSurrogate(title[title.size() - 1].unicode())) {
+			title.chop(1);
+		}
+	}
+	const auto id = current->id.bare;
+	return title.isEmpty()
+		? u"post%1"_q.arg(id)
+		: u"post%1_%2"_q.arg(id).arg(SanitizeNamePart(title));
+}
+
 // Windows device names match the stem before the first dot, and the
 // file system ignores trailing dots and spaces in every name part.
 [[nodiscard]] QString SanitizeSegment(QString segment) {
@@ -607,6 +652,9 @@ void MoveMessageFilesIntoDeleted(ID userId, ID peerId, int messageId) {
 		{ u"topic_id"_q, item->history()->peer->isForum()
 			? SanitizeNamePart(QString::number(item->topicRootId().bare))
 			: QString() },
+		// Channel discussion groups: the post the comment thread belongs
+		// to ("post12345_Title excerpt"). Empty outside comment threads.
+		{ u"post"_q, PostFolderForItem(item) },
 		{ u"msg_id"_q, QString::number(item->id.bare) },
 		{ u"media_id"_q, QString::number(media.mediaId) },
 		{ u"type"_q, TypeName(media.type) },
