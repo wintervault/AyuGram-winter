@@ -14,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <set>
 
 using namespace sqlite_orm;
 
@@ -885,6 +886,69 @@ std::vector<MonitorFile> getMonitorFiles(ID userId, int limitRows) {
 		LOG(("Failed to get monitor files: %1").arg(ex.what()));
 		return {};
 	}
+}
+
+std::vector<MonitorFile> getMonitorReportFiles(
+		const std::vector<ID> &userIds,
+		int totalLimit,
+		int perPeerReserve) {
+	auto result = std::vector<MonitorFile>();
+	if (userIds.empty() || totalLimit <= 0) {
+		return result;
+	}
+	try {
+		auto seenFakeIds = std::set<ID>();
+		const auto perAccount = std::max(
+			perPeerReserve,
+			totalLimit / int(userIds.size()));
+		for (const auto uid : userIds) {
+			auto batch = storage.get_all<MonitorFile>(
+				where(c(&MonitorFile::userId) == uid),
+				order_by(&MonitorFile::fakeId).desc(),
+				limit(perAccount));
+			auto peerCounts = std::map<ID, int>();
+			for (const auto &row : batch) {
+				if (seenFakeIds.insert(row.fakeId).second) {
+					++peerCounts[row.peerId];
+					result.push_back(row);
+				}
+			}
+			// If this account has more rows than perAccount, make sure
+			// quiet chats are not starved out of the report.
+			if (int(batch.size()) >= perAccount && perPeerReserve > 0) {
+				const auto peers = storage.select(
+					columns(&MonitorFile::peerId),
+					where(c(&MonitorFile::userId) == uid),
+					group_by(&MonitorFile::peerId));
+				for (const auto &peerRow : peers) {
+					const auto peerId = std::get<0>(peerRow);
+					if (peerCounts[peerId] >= perPeerReserve) {
+						continue;
+					}
+					auto extra = storage.get_all<MonitorFile>(
+						where(
+							c(&MonitorFile::userId) == uid &&
+							c(&MonitorFile::peerId) == peerId),
+						order_by(&MonitorFile::fakeId).desc(),
+						limit(perPeerReserve));
+					for (const auto &row : extra) {
+						if (seenFakeIds.insert(row.fakeId).second) {
+							result.push_back(row);
+						}
+					}
+				}
+			}
+		}
+		std::sort(
+			result.begin(),
+			result.end(),
+			[](const MonitorFile &a, const MonitorFile &b) {
+				return a.fakeId > b.fakeId;
+			});
+	} catch (std::exception &ex) {
+		LOG(("Failed to get monitor report files: %1").arg(ex.what()));
+	}
+	return result;
 }
 
 MonitorFilePage getMonitorFilesPage(

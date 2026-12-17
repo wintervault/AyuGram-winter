@@ -26,6 +26,7 @@
 #include "data/data_session.h"
 #include "history/history.h"
 #include "history/history_item.h"
+#include "history/history_item_components.h"
 #include "main/main_session.h"
 
 #include <QCryptographicHash>
@@ -119,6 +120,42 @@ struct PendingMedia {
 [[nodiscard]] QString PostFolderForItem(not_null<HistoryItem*> item) {
 	const auto session = &item->history()->session();
 	const auto peerId = item->history()->peer->id;
+	const auto formatStub = [](not_null<HistoryItem*> stub) -> QString {
+		const auto from = stub->from();
+		if (!from || !from->isBroadcast()) {
+			return QString();
+		}
+		auto title = stub->originalText().text.simplified();
+		constexpr auto kTitleLimit = 64;
+		if (title.size() > kTitleLimit) {
+			title = title.left(kTitleLimit);
+			while (!title.isEmpty()
+				&& QChar::isHighSurrogate(title[title.size() - 1].unicode())) {
+				title.chop(1);
+			}
+		}
+		const auto id = stub->id.bare;
+		return title.isEmpty()
+			? u"post%1"_q.arg(id)
+			: u"post%1_%2"_q.arg(id).arg(SanitizeNamePart(title));
+	};
+
+	// Comments in channel discussion threads carry reply_to_top_id pointing
+	// straight to the auto-forwarded channel post stub, so deep reply chains
+	// resolve in 1 hop even when intermediate comments are not in memory.
+	if (const auto reply = item->Get<HistoryMessageReply>()) {
+		if (!reply->topicPost() && reply->topMessageId()) {
+			if (const auto top = session->data().message(
+					peerId,
+					reply->topMessageId())) {
+				const auto folder = formatStub(top);
+				if (!folder.isEmpty()) {
+					return folder;
+				}
+			}
+		}
+	}
+
 	auto current = item;
 	constexpr auto kMaxWalk = 16;
 	for (auto walked = 0; walked < kMaxWalk; ++walked) {
@@ -136,23 +173,7 @@ struct PendingMedia {
 	// broadcast channel itself, while comments come from users (an
 	// anonymous group admin writes with the megagroup as the sender -
 	// isChannel() would match that too, isBroadcast() does not).
-	const auto from = current->from();
-	if (!from || !from->isBroadcast()) {
-		return QString();
-	}
-	auto title = current->originalText().text.simplified();
-	constexpr auto kTitleLimit = 64;
-	if (title.size() > kTitleLimit) {
-		title = title.left(kTitleLimit);
-		while (!title.isEmpty()
-			&& QChar::isHighSurrogate(title[title.size() - 1].unicode())) {
-			title.chop(1);
-		}
-	}
-	const auto id = current->id.bare;
-	return title.isEmpty()
-		? u"post%1"_q.arg(id)
-		: u"post%1_%2"_q.arg(id).arg(SanitizeNamePart(title));
+	return formatStub(current);
 }
 
 // Windows device names match the stem before the first dot, and the
@@ -558,7 +579,7 @@ void MoveIntoDeletedWithRetry(MonitorFile row) {
 		return;
 	}
 	QTimer::singleShot(5000, [row]() mutable {
-		MoveIntoDeleted(row);
+		Q_UNUSED(MoveIntoDeleted(row));
 	});
 }
 

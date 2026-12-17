@@ -73,6 +73,10 @@ std::optional<ID> addMonitorFile(const MonitorFile &file);
 void updateMonitorFile(const MonitorFile &file);
 std::optional<int> getLatestFileVersion(ID userId, ID peerId, int messageId);
 std::vector<MonitorFile> getMonitorFiles(ID userId, int limit);
+std::vector<MonitorFile> getMonitorReportFiles(
+	const std::vector<ID> &userIds,
+	int totalLimit,
+	int perPeerReserve);
 MonitorFilePage getMonitorFilesPage(
 	ID userId,
 	const MonitorFileFilter &filter,
