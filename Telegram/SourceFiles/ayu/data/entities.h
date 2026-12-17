@@ -178,6 +178,12 @@ public:
 	// Short caption excerpt kept as deletion context (see
 	// TruncateCaption); empty for rows created before deletions.
 	std::string caption;
+	// Sender of the message at download time (masked bare peer id;
+	// 0 for rows created before this field existed).
+	ID fromId = 0;
+	// Display-name snapshot taken next to fromId, so the report stays
+	// readable when the sender is not loaded in memory any more.
+	std::string fromName;
 };
 
 class MonitorEvent

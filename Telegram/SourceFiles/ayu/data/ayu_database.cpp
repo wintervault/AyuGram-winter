@@ -191,7 +191,9 @@ auto storage = make_storage(
 		// existing databases carries them, so pre-v1.4 rows read back
 		// as 0 / empty instead of NULL.
 		make_column("deletedDate", &MonitorFile::deletedDate, default_value(0)),
-		make_column("caption", &MonitorFile::caption, default_value(std::string()))
+		make_column("caption", &MonitorFile::caption, default_value(std::string())),
+		make_column("fromId", &MonitorFile::fromId, default_value(0)),
+		make_column("fromName", &MonitorFile::fromName, default_value(std::string()))
 	),
 	make_table<MonitorEvent>(
 		"MonitorEvent",

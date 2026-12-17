@@ -137,7 +137,7 @@ struct PendingMedia {
 		const auto id = stub->id.bare;
 		return title.isEmpty()
 			? u"post%1"_q.arg(id)
-			: u"post%1_%2"_q.arg(id).arg(SanitizeNamePart(title));
+			: u"post%1_%2"_q.arg(QString::number(id), SanitizeNamePart(title));
 	};
 
 	// Comments in channel discussion threads carry reply_to_top_id pointing
@@ -631,6 +631,35 @@ void MoveMessageFilesIntoDeleted(ID userId, ID peerId, int messageId) {
 	return std::nullopt;
 }
 
+struct SenderInfo {
+	ID fromId = 0;
+	std::string fromName;
+};
+
+// Sender snapshot taken while the message is still alive in memory:
+// from() is a pure in-memory accessor (no network), and the name is
+// stored so old records stay readable after the sender gets unloaded.
+[[nodiscard]] SenderInfo SenderInfoForItem(
+		not_null<HistoryItem*> item) {
+	auto result = SenderInfo();
+	const auto from = item->from();
+	if (!from) {
+		return result;
+	}
+	result.fromId = from->id.value & PeerId::kChatTypeMask;
+	auto name = from->name();
+	constexpr auto kNameLimit = 128;
+	if (name.size() > kNameLimit) {
+		name = name.left(kNameLimit);
+		while (!name.isEmpty()
+			&& QChar::isHighSurrogate(name[name.size() - 1].unicode())) {
+			name.chop(1);
+		}
+	}
+	result.fromName = name.toStdString();
+	return result;
+}
+
 [[nodiscard]] QString BuildFilePath(not_null<HistoryItem*> item, int version) {
 	const auto &settings = AyuSettings::getInstance();
 	auto templ = settings.monitorNameTemplate();
@@ -781,6 +810,7 @@ EnsureResult EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 	const auto msgId = item->id.bare;
 	const auto typeName = TypeName(media.type).toStdString();
 	const auto origin = item->fullId();
+	const auto sender = SenderInfoForItem(item);
 
 	if (!TypeAllowed(media.type)) {
 		// Global toggles are visible in the settings, no event spam.
@@ -897,6 +927,8 @@ EnsureResult EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 					+ std::to_string(existing->messageId);
 				dup.date = item->date();
 				dup.downloadedDate = base::unixtime::now();
+				dup.fromId = sender.fromId;
+				dup.fromName = sender.fromName;
 				AyuDatabase::Monitor::addMonitorFile(dup);
 				ScheduleMonitorReport(userId);
 				AppendEvent(
@@ -906,8 +938,9 @@ EnsureResult EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 					peerId,
 					msgId,
 					u"duplicate: %1 (first seen in #%2)"_q
-						.arg(rowInfo.fileName())
-						.arg(existing->messageId));
+						.arg(
+							rowInfo.fileName(),
+							QString::number(existing->messageId)));
 			}
 			return EnsureResult::Duplicate;
 		}
@@ -1010,6 +1043,8 @@ EnsureResult EnsureMediaDownloaded(not_null<HistoryItem*> item) {
 		fresh.status = int(MonitorFileStatus::pending);
 		fresh.date = item->date();
 		fresh.downloadedDate = base::unixtime::now();
+		fresh.fromId = sender.fromId;
+		fresh.fromName = sender.fromName;
 		const auto rowId = AyuDatabase::Monitor::addMonitorFile(fresh);
 		if (!rowId.has_value()) {
 			AppendSkipEvent(
@@ -1167,6 +1202,7 @@ void HandleItemDeleted(
 		// all in the timeline.
 		const auto pending = ExtractMedia(item);
 		if (pending.has_value()) {
+			const auto sender = SenderInfoForItem(item);
 			auto marker = MonitorFile();
 			marker.userId = userId;
 			marker.mediaId = pending->mediaId;
@@ -1183,6 +1219,8 @@ void HandleItemDeleted(
 			marker.downloadedDate = now;
 			marker.deletedDate = now;
 			marker.caption = caption;
+			marker.fromId = sender.fromId;
+			marker.fromName = sender.fromName;
 			AyuDatabase::Monitor::addMonitorFile(marker);
 		}
 	}

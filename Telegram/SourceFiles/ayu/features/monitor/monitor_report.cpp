@@ -311,6 +311,8 @@ struct Grouped {
 	QString contextLabel; // human-readable badge/tree text
 	QString link;
 	QString caption;
+	ID senderId = 0;
+	QString senderName;
 	std::vector<const MonitorFile *> rows;
 };
 
@@ -332,6 +334,14 @@ struct ChatNode {
 	std::vector<SubScopeNode> children;
 };
 
+struct SenderNode {
+	ID id = 0;
+	QString name;
+	int count = 0;
+	int deletedCount = 0;
+	int latestTs = 0;
+};
+
 struct ReportSummary {
 	int deletedGroups = 0;
 	int replacedGroups = 0;
@@ -339,6 +349,7 @@ struct ReportSummary {
 	int failedGroups = 0;
 	int64 totalBytes = 0;
 	std::vector<ChatNode> chatTree;
+	std::vector<SenderNode> senders;
 	std::set<std::string> presentTypes;
 };
 
@@ -391,6 +402,7 @@ void CollectReportGroups(
 		std::map<QString, SubScopeNode> subs;
 	};
 	auto chatMap = std::map<ID, ChatAccum>();
+	auto senderMap = std::map<ID, SenderNode>();
 
 	for (auto &group : groups) {
 		auto peerLoadedOk = false;
@@ -456,6 +468,10 @@ void CollectReportGroups(
 			if (row->status == int(MonitorFileStatus::failed)) {
 				group.hasFailed = true;
 			}
+			if (group.senderId == 0 && row->fromId > 0) {
+				group.senderId = row->fromId;
+				group.senderName = QString::fromStdString(row->fromName);
+			}
 			if (!row->type.empty()) {
 				summary.presentTypes.insert(row->type);
 			}
@@ -484,6 +500,50 @@ void CollectReportGroups(
 					}
 				}
 			}
+		}
+
+		if (group.senderId > 0) {
+			if (group.senderId == group.peerId) {
+				// Channel posts, private chats and anonymous admins send
+				// as the chat itself: the chat name already tells it.
+				group.senderId = 0;
+				group.senderName.clear();
+			} else {
+				if (session) {
+					auto &data = session->data();
+					const auto senderCandidates = {
+						peerFromUser(UserId(group.senderId)),
+						peerFromChannel(ChannelId(group.senderId)),
+						peerFromChat(ChatId(group.senderId)),
+					};
+					for (const auto &candidate : senderCandidates) {
+						if (const auto sender = data.peerLoaded(candidate)) {
+							const auto liveName = sender->name();
+							if (!liveName.isEmpty()) {
+								group.senderName = liveName;
+							}
+							break;
+						}
+					}
+				}
+				if (group.senderName.isEmpty()) {
+					group.senderName = u"#%1"_q.arg(group.senderId);
+				}
+			}
+		}
+
+		if (group.senderId > 0) {
+			auto &sender = senderMap[group.senderId];
+			sender.id = group.senderId;
+			if (!group.senderName.isEmpty()
+				&& (sender.name.isEmpty() || group.ts >= sender.latestTs)) {
+				sender.name = group.senderName;
+			}
+			++sender.count;
+			if (group.hasDeleted) {
+				++sender.deletedCount;
+			}
+			sender.latestTs = std::max(sender.latestTs, group.ts);
 		}
 
 		if (!peerLoadedOk || group.chatName.isEmpty()) {
@@ -619,6 +679,23 @@ void CollectReportGroups(
 			}
 			return a.count > b.count;
 		});
+
+	summary.senders.reserve(senderMap.size());
+	for (auto &[id, node] : senderMap) {
+		summary.senders.push_back(std::move(node));
+	}
+	std::sort(
+		summary.senders.begin(),
+		summary.senders.end(),
+		[](const SenderNode &a, const SenderNode &b) {
+			if (a.count != b.count) {
+				return a.count > b.count;
+			}
+			if (a.latestTs != b.latestTs) {
+				return a.latestTs > b.latestTs;
+			}
+			return a.id < b.id;
+		});
 }
 
 void AppendHeadStyles(QString &html) {
@@ -697,13 +774,20 @@ button,input,select{font:inherit;color:inherit}
 body.sider-collapsed .sider{display:none}
 .sider-head{padding:10px 12px;border-bottom:1px solid var(--border-soft);display:flex;flex-direction:column;gap:8px}
 .sider-title-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.sider-title{font-size:13px;font-weight:600;color:var(--ink-1)}
+.sider-tabs{display:flex;flex:1;align-items:center;gap:2px;background:rgba(0,0,0,.04);border-radius:var(--r-md);padding:3px}
+.sider-tab{appearance:none;border:0;background:transparent;border-radius:var(--r-sm);height:28px;padding:0 8px;font-size:13px;color:var(--ink-2);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;flex:1;position:relative;transition:color .15s var(--ease),background-color .15s var(--ease),box-shadow .15s var(--ease)}
+.sider-tab:hover:not([aria-selected="true"]){color:var(--ink-1);background:var(--bg-hover)}
+.sider-tab[aria-selected="true"]{background:var(--bg-container);color:var(--ink-1);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.sider-tab .tab-cnt{font-size:11px;color:var(--ink-3);font-variant-numeric:tabular-nums}
+.sider-tab[aria-selected="true"] .tab-cnt{color:var(--primary)}
+.sider-tab.has-filter::after{content:"";position:absolute;top:6px;right:7px;width:6px;height:6px;border-radius:99px;background:var(--primary)}
 .sider-close{display:none;border:0;background:transparent;color:var(--ink-3);cursor:pointer;padding:2px 6px;border-radius:var(--r-sm)}
 .sider-filter{width:100%;height:28px;padding:2px 8px;border:1px solid var(--border);border-radius:var(--r-sm);font-size:12px;background:var(--bg-subtle)}
 .sider-filter:focus{outline:none;border-color:var(--primary);background:var(--bg-container)}
 .tree{overflow-y:auto;padding:6px;scrollbar-width:thin}
 .tree-item{display:flex;align-items:center;gap:4px;min-height:32px;padding:4px 8px;border-radius:var(--r-md);cursor:pointer;font-size:13px;color:var(--ink-2);transition:background-color .12s var(--ease),color .12s var(--ease);user-select:none}
 .tree-item:hover{background:var(--bg-hover);color:var(--ink-1)}
+.tree-item:focus-visible{outline:2px solid var(--primary);outline-offset:-2px}
 .tree-item.selected{background:var(--primary-bg);color:var(--primary-active);font-weight:600}
 .tree-item[hidden],.tree-children[hidden],.tree-group[hidden]{display:none}
 .tree-exp{width:20px;height:20px;flex-shrink:0;border:0;background:transparent;border-radius:var(--r-sm);display:grid;place-items:center;color:var(--ink-3);cursor:pointer;padding:0;transition:transform .15s var(--ease)}
@@ -719,6 +803,8 @@ body.sider-collapsed .sider{display:none}
 .tree-sub-item{min-height:28px;padding:3px 8px;font-size:12px}
 .tree-kind{flex-shrink:0;font-size:10px;line-height:15px;padding:0 4px;border-radius:3px;background:rgba(0,0,0,.05);color:var(--ink-3);font-family:var(--font-mono)}
 .tree-kind.post{background:#fff7e6;color:#d46b08}
+.tree-id{flex-shrink:0;font-family:var(--font-mono);font-size:10px;color:var(--ink-3)}
+.sender-avatar{width:20px;height:20px;flex-shrink:0;border-radius:999px;background:var(--bg-hover);color:var(--ink-3);display:grid;place-items:center}
 .sider-backdrop{display:none}
 main#feed{flex:1;min-width:0}
 .day-header{display:flex;align-items:center;gap:10px;margin:20px 0 10px;font-size:12px;font-weight:600;color:var(--ink-3);font-variant-numeric:tabular-nums}
@@ -739,6 +825,8 @@ main#feed{flex:1;min-width:0}
 .topic-pill{font-size:12px;color:var(--ink-2);background:var(--bg-hover);border-radius:var(--r-sm);padding:1px 7px;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .topic-pill.post{background:var(--warn-bg);color:var(--warn-text)}
 .msgid{font-family:var(--font-mono);font-size:12px;color:var(--ink-3);font-variant-numeric:tabular-nums}
+.sender{font-size:12px;color:var(--ink-2);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border:0;background:transparent;padding:0;cursor:pointer;text-align:left}
+.sender:hover{color:var(--primary)}
 .mtime{font-size:12px;color:var(--ink-3);font-variant-numeric:tabular-nums}
 .ghead-actions{display:flex;align-items:center;gap:8px}
 .chat-link{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--primary);text-decoration:none;padding:3px 8px;border-radius:var(--r-sm);transition:background-color .15s var(--ease),color .15s var(--ease)}
@@ -896,10 +984,25 @@ void AppendFooterAndScript(QString &html) {
   const scopeChip=document.getElementById('scope-chip');
   const scopeLabel=document.getElementById('scope-label');
   const scopeClear=document.getElementById('scope-clear');
+  const senderChip=document.getElementById('sender-chip');
+  const senderLabel=document.getElementById('sender-label');
+  const senderClear=document.getElementById('sender-clear');
+  const tabChats=document.getElementById('tab-chats');
+  const tabSenders=document.getElementById('tab-senders');
+  const chatPane=document.getElementById('chat-pane');
+  const senderPane=document.getElementById('sender-pane');
+  const topbar=document.querySelector('.topbar');
+  const toolbarWrap=document.querySelector('.toolbar-wrap');
 
   let activeStatus='all';
   let activePeer='all';
   let activeCtx='all';
+  let activeSender='all';
+  let activeSenderName='';
+  let activeSenderLabel='';
+  let activeTab='chats';
+  let chatFilterText='';
+  let senderFilterText='';
 
   for(const img of feed.querySelectorAll('img.thumb')){
     img.addEventListener('error',()=>{
@@ -915,8 +1018,87 @@ void AppendFooterAndScript(QString &html) {
     },{once:true});
   }
 
+  const senderAllCounts=new Map();
+  const senderAllDeleted=new Map();
+  const senderPeerCounts=new Map();
+  const senderPeerDeleted=new Map();
+  const senderCtxCounts=new Map();
+  const senderCtxDeleted=new Map();
+  for(const g of groups){
+    const sid=g.dataset.sender;
+    if(!sid||sid==='0')continue;
+    const peer=g.dataset.peer;
+    const skey=peer+'|'+g.dataset.ctx;
+    const deleted=g.dataset.deleted==='1';
+    senderAllCounts.set(sid,(senderAllCounts.get(sid)||0)+1);
+    let pm=senderPeerCounts.get(peer);
+    if(!pm)senderPeerCounts.set(peer,pm=new Map());
+    pm.set(sid,(pm.get(sid)||0)+1);
+    let cm=senderCtxCounts.get(skey);
+    if(!cm)senderCtxCounts.set(skey,cm=new Map());
+    cm.set(sid,(cm.get(sid)||0)+1);
+    if(deleted){
+      senderAllDeleted.set(sid,(senderAllDeleted.get(sid)||0)+1);
+      let pd=senderPeerDeleted.get(peer);
+      if(!pd)senderPeerDeleted.set(peer,pd=new Map());
+      pd.set(sid,(pd.get(sid)||0)+1);
+      let cd=senderCtxDeleted.get(skey);
+      if(!cd)senderCtxDeleted.set(skey,cd=new Map());
+      cd.set(sid,(cd.get(sid)||0)+1);
+    }
+  }
+  let senderScopeSig='';
+  function applySenderVisibility(force){
+    const sig=activePeer+'|'+activeCtx;
+    if(!force&&sig===senderScopeSig)return;
+    senderScopeSig=sig;
+    const peerCounts=(activePeer==='all')
+      ?senderAllCounts
+      :(activeCtx==='all'
+        ?(senderPeerCounts.get(activePeer)||new Map())
+        :(senderCtxCounts.get(activePeer+'|'+activeCtx)||new Map()));
+    const peerDeleted=(activePeer==='all')
+      ?senderAllDeleted
+      :(activeCtx==='all'
+        ?(senderPeerDeleted.get(activePeer)||new Map())
+        :(senderCtxDeleted.get(activePeer+'|'+activeCtx)||new Map()));
+    const q=treeFilter.value.trim().toLowerCase();
+    let inScope=0;
+    for(const row of senderPane.querySelectorAll('.tree-sender-item')){
+      if(row.dataset.senderId==='all')continue;
+      const sid=row.dataset.senderId;
+      const count=peerCounts.get(sid)||0;
+      const selected=row.classList.contains('selected');
+      const visible=count>0||selected;
+      const hay=((row.querySelector('.tree-label')?.textContent||'')+' '+sid).toLowerCase();
+      row.hidden=!visible||(!!q&&!hay.includes(q));
+      const cnt=row.querySelector('.tree-cnt');
+      if(cnt)cnt.textContent=String(count);
+      const del=row.querySelector('.tree-del');
+      if(del){
+        const dc=peerDeleted.get(sid)||0;
+        del.textContent=String(dc);
+        del.hidden=dc===0;
+      }
+      if(count>0)++inScope;
+    }
+    const allRow=senderPane.querySelector('.tree-sender-item[data-sender-id="all"]');
+    if(allRow){
+      const cnt=allRow.querySelector('.tree-cnt');
+      if(cnt)cnt.textContent=String(inScope);
+    }
+    const tabCnt=tabSenders.querySelector('.tab-cnt');
+    if(tabCnt)tabCnt.textContent=String(inScope);
+    tabSenders.title=(activePeer==='all')
+      ?(inScope+' senders')
+      :(inScope+' senders in this scope');
+  }
+
+)HTML"_q;
+
+	html += uR"HTML(
   function updateScopeChip(){
-    const sel=tree.querySelector('.tree-item.selected');
+    const sel=tree.querySelector('.tree-item.selected:not(.tree-sender-item)');
     if(activePeer==='all'){
       scopeChip.hidden=true;
     }else{
@@ -925,6 +1107,16 @@ void AppendFooterAndScript(QString &html) {
       scopeLabel.textContent=subText?(chatText+' › '+subText):chatText;
       scopeChip.hidden=false;
     }
+    if(activeSender==='all'){
+      senderChip.hidden=true;
+    }else{
+      senderLabel.textContent='by '+(activeSenderLabel||activeSenderName);
+      senderChip.hidden=false;
+    }
+    tabChats.classList.toggle('has-filter',activePeer!=='all'||activeCtx!=='all');
+    tabSenders.classList.toggle('has-filter',activeSender!=='all');
+    scopeLabel.title=scopeLabel.textContent;
+    senderLabel.title=senderLabel.textContent;
   }
 
   function applySortAndFilters(){
@@ -978,6 +1170,7 @@ void AppendFooterAndScript(QString &html) {
       if(activeStatus!=='all'&&g.dataset[activeStatus]!=='1')ok=false;
       if(ok&&activePeer!=='all'&&g.dataset.peer!==activePeer)ok=false;
       if(ok&&activeCtx!=='all'&&g.dataset.ctx!==activeCtx)ok=false;
+      if(ok&&activeSender!=='all'&&g.dataset.sender!==activeSender)ok=false;
       if(ok&&type!=='all'){
         const types=(g.dataset.types||'').split(' ');
         if(!types.includes(type))ok=false;
@@ -1002,20 +1195,36 @@ void AppendFooterAndScript(QString &html) {
     }
     const total=groups.length;
     visibleCount.textContent=shown+' / '+total+' messages';
-    const filtered=activeStatus!=='all'||activePeer!=='all'||activeCtx!=='all'||type!=='all'||query!==''||sort!=='newest';
+    const filtered=activeStatus!=='all'||activePeer!=='all'||activeCtx!=='all'||activeSender!=='all'||type!=='all'||query!==''||sort!=='newest';
     resetBtn.hidden=!filtered;
     emptyBox.hidden=total===0||shown>0;
     updateScopeChip();
+    applySenderVisibility();
   }
 )HTML"_q;
 
 	html += uR"HTML(
   function selectTreeItem(item){
-    for(const el of tree.querySelectorAll('.tree-item.selected'))el.classList.remove('selected');
+    for(const el of tree.querySelectorAll('.tree-item.selected:not(.tree-sender-item)'))el.classList.remove('selected');
     item.classList.add('selected');
     activePeer=item.dataset.peer||'all';
     activeCtx=item.dataset.ctx||'all';
-    document.body.classList.remove('drawer-open');
+    setDrawer(false);
+    applySortAndFilters();
+  }
+
+  function selectSenderItem(item){
+    if(activeTab!=='senders')setTab('senders');
+    for(const el of tree.querySelectorAll('.tree-sender-item.selected'))el.classList.remove('selected');
+    item.classList.add('selected');
+    activeSender=item.dataset.senderId||'all';
+    activeSenderName=item.dataset.senderName||'';
+    activeSenderLabel=(activeSender==='all')
+      ?''
+      :(item.dataset.senderDup==='1'
+        ?(activeSenderName+' #'+activeSender)
+        :activeSenderName);
+    setDrawer(false);
     applySortAndFilters();
   }
 
@@ -1032,6 +1241,11 @@ void AppendFooterAndScript(QString &html) {
       }
       return;
     }
+    const senderItem=e.target.closest('.tree-sender-item');
+    if(senderItem){
+      selectSenderItem(senderItem);
+      return;
+    }
     const item=e.target.closest('.tree-item');
     if(!item)return;
     selectTreeItem(item);
@@ -1039,6 +1253,12 @@ void AppendFooterAndScript(QString &html) {
 
   tree.addEventListener('keydown',e=>{
     if(e.key==='Enter'||e.key===' '){
+      const senderItem=e.target.closest('.tree-sender-item');
+      if(senderItem&&!e.target.closest('.tree-exp')){
+        e.preventDefault();
+        selectSenderItem(senderItem);
+        return;
+      }
       const item=e.target.closest('.tree-item');
       if(item&&!e.target.closest('.tree-exp')){
         e.preventDefault();
@@ -1047,8 +1267,12 @@ void AppendFooterAndScript(QString &html) {
     }
   });
 
-  treeFilter.addEventListener('input',()=>{
+  function applyTreeFilter(){
     const q=treeFilter.value.trim().toLowerCase();
+    if(activeTab==='senders'){
+      applySenderVisibility(true);
+      return;
+    }
     for(const grp of tree.querySelectorAll('.tree-group')){
       const chatItem=grp.querySelector(':scope > .tree-item');
       const chatText=(chatItem?.querySelector('.tree-label')?.textContent||'').toLowerCase();
@@ -1075,20 +1299,81 @@ void AppendFooterAndScript(QString &html) {
         if(exp)exp.setAttribute('aria-expanded','true');
       }
     }
+  }
+
+  function setTab(tab){
+    if(activeTab==='chats')chatFilterText=treeFilter.value;
+    else senderFilterText=treeFilter.value;
+    activeTab=tab;
+    tabChats.setAttribute('aria-pressed',tab==='chats'?'true':'false');
+    tabSenders.setAttribute('aria-pressed',tab==='senders'?'true':'false');
+    chatPane.hidden=tab!=='chats';
+    senderPane.hidden=tab!=='senders';
+    treeFilter.value=(tab==='chats')?chatFilterText:senderFilterText;
+    treeFilter.placeholder=tab==='chats'
+      ?'Filter chats, topics, posts...'
+      :'Filter senders by name or #id...';
+    applyTreeFilter();
+  }
+
+  function setDrawer(open){
+    const wasOpen=document.body.classList.contains('drawer-open');
+    if(open){
+      document.body.classList.add('drawer-open');
+      feed.inert=true;
+      topbar.inert=true;
+      toolbarWrap.inert=true;
+      (activeTab==='senders'?tabSenders:tabChats).focus();
+    }else{
+      document.body.classList.remove('drawer-open');
+      feed.inert=false;
+      topbar.inert=false;
+      toolbarWrap.inert=false;
+      if(wasOpen&&window.innerWidth<=960)siderToggle.focus();
+    }
+  }
+
+  tabChats.addEventListener('click',()=>setTab('chats'));
+  tabSenders.addEventListener('click',()=>setTab('senders'));
+  treeFilter.addEventListener('input',()=>{
+    if(activeTab==='chats')chatFilterText=treeFilter.value;
+    else senderFilterText=treeFilter.value;
+    applyTreeFilter();
   });
 
   siderToggle.addEventListener('click',()=>{
     if(window.innerWidth<=960){
-      document.body.classList.toggle('drawer-open');
+      setDrawer(!document.body.classList.contains('drawer-open'));
     }else{
       document.body.classList.toggle('sider-collapsed');
     }
   });
-  siderClose.addEventListener('click',()=>document.body.classList.remove('drawer-open'));
-  siderBackdrop.addEventListener('click',()=>document.body.classList.remove('drawer-open'));
+  siderClose.addEventListener('click',()=>setDrawer(false));
+  siderBackdrop.addEventListener('click',()=>setDrawer(false));
+  function focusBrowserTab(tab){
+    if(window.innerWidth<=960){
+      siderToggle.focus();
+    }else if(document.body.classList.contains('sider-collapsed')){
+      qInput.focus();
+    }else{
+      (tab==='senders'?tabSenders:tabChats).focus();
+    }
+  }
+
   scopeClear.addEventListener('click',()=>{
     const rootItem=tree.querySelector('.tree-item[data-peer="all"]');
     if(rootItem)selectTreeItem(rootItem);
+    focusBrowserTab('chats');
+  });
+  senderClear.addEventListener('click',()=>{
+    const allItem=tree.querySelector('.tree-sender-item[data-sender-id="all"]');
+    if(allItem){
+      selectSenderItem(allItem);
+    }else{
+      activeSender='all';activeSenderName='';activeSenderLabel='';
+      applySortAndFilters();
+    }
+    focusBrowserTab('senders');
   });
 
   for(const btn of statusBtns){
@@ -1103,21 +1388,40 @@ void AppendFooterAndScript(QString &html) {
   typeSel.addEventListener('change',applySortAndFilters);
   sortSel.addEventListener('change',applySortAndFilters);
 
+  feed.addEventListener('click',e=>{
+    const btn=e.target.closest('.sender[data-sender-id]');
+    if(!btn)return;
+    e.preventDefault();
+    const item=tree.querySelector('.tree-sender-item[data-sender-id="'+btn.dataset.senderId+'"]');
+    if(item)selectSenderItem(item);
+  });
+
   function resetAll(){
+    chatFilterText='';senderFilterText='';treeFilter.value='';
+    setTab('chats');
     activeStatus='all';
     for(const b of statusBtns)b.setAttribute('aria-pressed',b.dataset.filterStatus==='all'?'true':'false');
     qInput.value='';typeSel.value='all';sortSel.value='newest';
     const rootItem=tree.querySelector('.tree-item[data-peer="all"]');
     if(rootItem){
-      for(const el of tree.querySelectorAll('.tree-item.selected'))el.classList.remove('selected');
+      for(const el of tree.querySelectorAll('.tree-item.selected:not(.tree-sender-item)'))el.classList.remove('selected');
       rootItem.classList.add('selected');
     }
-    activePeer='all';activeCtx='all';
+    for(const el of tree.querySelectorAll('.tree-sender-item.selected'))el.classList.remove('selected');
+    const allSender=tree.querySelector('.tree-sender-item[data-sender-id="all"]');
+    if(allSender)allSender.classList.add('selected');
+    activePeer='all';activeCtx='all';activeSender='all';activeSenderName='';activeSenderLabel='';
     applySortAndFilters();
+    qInput.focus();
   }
   resetBtn.addEventListener('click',resetAll);
   emptyResetBtn.addEventListener('click',resetAll);
 
+  window.addEventListener('resize',()=>{
+    if(window.innerWidth>960&&document.body.classList.contains('drawer-open')){
+      setDrawer(false);
+    }
+  });
   window.addEventListener('scroll',()=>{
     backTop.classList.toggle('visible',window.scrollY>360);
   },{passive:true});
@@ -1197,7 +1501,8 @@ void AppendFooterAndScript(QString &html) {
       showStageFallback((d.type||'document').toUpperCase()+(d.size?' · '+d.size:''));
     }
 
-    lbMeta.textContent=[d.chat,d.msg,d.time,d.type,d.size].filter(Boolean).join(' · ');
+    const sender=d.sender?('by '+d.sender):'';
+    lbMeta.textContent=[d.chat,sender,d.msg,d.time,d.type,d.size].filter(Boolean).join(' · ');
     if(d.cap){lbCap.textContent=d.cap;lbCap.hidden=false;}else{lbCap.hidden=true;}
     lbPath.textContent=d.rel||href;
     lbCopy.textContent='Copy path';
@@ -1252,7 +1557,7 @@ void AppendFooterAndScript(QString &html) {
       return;
     }
     if(e.key==='Escape'&&document.body.classList.contains('drawer-open')){
-      document.body.classList.remove('drawer-open');
+      setDrawer(false);
       return;
     }
     if(e.key==='/'&&document.activeElement!==qInput&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName)){
@@ -1296,7 +1601,7 @@ void AppendHeaderAndSidebar(
 		.arg(summary.failedGroups);
 	html += u"</div></div></header>"_q;
 
-	html += uR"HTML(<div class="toolbar-wrap"><div class="toolbar"><button id="sider-toggle" class="sider-toggle" type="button" aria-label="Toggle conversations tree"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg><span>Chats</span></button><div id="scope-chip" class="scope-chip" hidden><span id="scope-label"></span><button id="scope-clear" type="button" aria-label="Clear chat scope">&times;</button></div><div class="search-box"><svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><input id="q" class="ctrl search-input" type="search" aria-label="Search messages, files, captions" placeholder="Search chat, topic, post, #id, file... ( / )"><button id="q-clear" class="search-clear" type="button" aria-label="Clear search" hidden><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>)HTML"_q;
+	html += uR"HTML(<div class="toolbar-wrap"><div class="toolbar"><button id="sider-toggle" class="sider-toggle" type="button" aria-label="Toggle conversations tree"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg><span>Browse</span></button><div id="scope-chip" class="scope-chip" hidden><span id="scope-label"></span><button id="scope-clear" type="button" aria-label="Clear chat scope">&times;</button></div><div id="sender-chip" class="scope-chip" hidden><span id="sender-label"></span><button id="sender-clear" type="button" aria-label="Clear sender filter">&times;</button></div><div class="search-box"><svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><input id="q" class="ctrl search-input" type="search" aria-label="Search messages, files, captions" placeholder="Search chat, topic, post, #id, file... ( / )"><button id="q-clear" class="search-clear" type="button" aria-label="Clear search" hidden><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>)HTML"_q;
 
 	html += u"<select id=\"type-filter\" class=\"ctrl select-ctrl\" aria-label=\"Filter by media type\"><option value=\"all\">All types</option>"_q;
 	for (const auto &type : summary.presentTypes) {
@@ -1315,7 +1620,11 @@ void AppendHeaderAndSidebar(
 	html += QString::number(groupCount);
 	html += uR"HTML( messages</span><button id="reset-filters" class="btn-link" type="button" hidden>Reset</button></div></div></div>)HTML"_q;
 
-	html += uR"HTML(<div class="shell"><div id="sider-backdrop" class="sider-backdrop"></div><aside class="sider" aria-label="Conversations hierarchy"><div class="sider-head"><div class="sider-title-row"><span class="sider-title">Conversations</span><button id="sider-close" class="sider-close" type="button" aria-label="Close sidebar">&times;</button></div><input id="tree-filter" class="tree-filter sider-filter" type="search" placeholder="Filter chats, topics, posts..." aria-label="Filter conversations"></div><div id="tree" class="tree" role="tree">)HTML"_q;
+	html += uR"HTML(<div class="shell"><div id="sider-backdrop" class="sider-backdrop"></div><aside class="sider" aria-label="Browser"><div class="sider-head"><div class="sider-title-row"><div class="sider-tabs" role="group" aria-label="Browser"><button id="tab-chats" class="sider-tab" type="button" aria-pressed="true">Chats <span class="tab-cnt">)HTML"_q;
+	html += QString::number(groupCount);
+	html += uR"HTML(</span></button><button id="tab-senders" class="sider-tab" type="button" aria-pressed="false">Senders <span class="tab-cnt">)HTML"_q;
+	html += QString::number(summary.senders.size());
+	html += uR"HTML(</span></button></div><button id="sider-close" class="sider-close" type="button" aria-label="Close sidebar">&times;</button></div><input id="tree-filter" class="tree-filter sider-filter" type="search" placeholder="Filter chats, topics, posts..." aria-label="Filter browser"></div><div id="tree" class="tree"><div id="chat-pane">)HTML"_q;
 
 	html += u"<div class=\"tree-item selected\" role=\"treeitem\" tabindex=\"0\" data-peer=\"all\" data-ctx=\"all\"><span class=\"tree-spacer\"></span><span class=\"tree-label\">All chats</span><span class=\"tree-badges\"><span class=\"tree-cnt\">%1</span></span></div>"_q
 		.arg(groupCount);
@@ -1381,6 +1690,48 @@ void AppendHeaderAndSidebar(
 		html += u"</div>"_q;
 	}
 
+	html += u"</div>"_q;
+
+	auto senderTotal = int(summary.senders.size());
+	auto senderNameCounts = std::map<QString, int>();
+	for (const auto &sender : summary.senders) {
+		++senderNameCounts[sender.name.toCaseFolded()];
+	}
+	html += uR"HTML(<div id="sender-pane" hidden>)HTML"_q;
+	html += u"<div class=\"tree-item tree-sender-item selected\" role=\"treeitem\" tabindex=\"0\" data-sender-id=\"all\"><span class=\"tree-spacer\"></span><span class=\"tree-label\">All senders</span><span class=\"tree-badges\"><span class=\"tree-cnt\">%1</span></span></div>"_q
+		.arg(senderTotal);
+	for (const auto &sender : summary.senders) {
+		const auto duplicatedName =
+			(senderNameCounts[sender.name.toCaseFolded()] > 1);
+		html += u"<div class=\"tree-item tree-sender-item\" role=\"treeitem\" tabindex=\"0\""_q;
+		AppendAttrInt(html, u"data-sender-id", sender.id);
+		AppendAttr(html, u"data-sender-name", sender.name);
+		if (duplicatedName) {
+			html += u" data-sender-dup=\"1\""_q;
+		}
+		html += u'>';
+		html += uR"HTML(<span class="sender-avatar" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg></span>)HTML"_q;
+		html += u"<span class=\"tree-label\""_q;
+		AppendAttr(
+			html,
+			u"title",
+			u"%1 (#%2)"_q.arg(sender.name, QString::number(sender.id)));
+		html += u'>';
+		html += EscapeHtml(sender.name);
+		html += u"</span>"_q;
+		if (duplicatedName) {
+			html += u"<span class=\"tree-id\">#%1</span>"_q.arg(sender.id);
+		}
+		html += u"<span class=\"tree-badges\">"_q;
+		if (sender.deletedCount > 0) {
+			html += u"<span class=\"tree-del\">%1</span>"_q
+				.arg(sender.deletedCount);
+		}
+		html += u"<span class=\"tree-cnt\">%1</span></span></div>"_q
+			.arg(sender.count);
+	}
+	html += u"</div>"_q;
+
 	html += u"</div></aside><main id=\"feed\">"_q;
 }
 
@@ -1440,6 +1791,7 @@ void AppendFileCard(
 	AppendAttr(html, u"data-name", name);
 	AppendAttr(html, u"data-rel", rel);
 	AppendAttr(html, u"data-chat", group.chatName);
+	AppendAttr(html, u"data-sender", group.senderName);
 	AppendAttr(html, u"data-msg", u"#%1"_q.arg(group.messageId));
 	AppendAttr(html, u"data-time", timeStr);
 	AppendAttr(html, u"data-size", sizeStr);
@@ -1547,6 +1899,7 @@ void AppendGroupHtml(
 	auto searchParts = QStringList{
 		group.chatName,
 		group.contextLabel,
+		group.senderName,
 		u"#%1"_q.arg(group.messageId),
 		group.caption,
 	};
@@ -1569,6 +1922,7 @@ void AppendGroupHtml(
 	html += u"<section class=\"group\""_q;
 	AppendAttrInt(html, u"data-peer", group.peerId);
 	AppendAttr(html, u"data-ctx", group.contextKey);
+	AppendAttrInt(html, u"data-sender", group.senderId);
 	AppendAttrInt(html, u"data-msg", group.messageId);
 	AppendAttr(html, u"data-day", day);
 	AppendAttrInt(html, u"data-ts", group.ts);
@@ -1599,6 +1953,15 @@ void AppendGroupHtml(
 		html += u"</span>"_q;
 	}
 	html += u"<span class=\"msgid\">#%1</span>"_q.arg(group.messageId);
+	if (group.senderId > 0 && !group.senderName.isEmpty()) {
+		html += u"<button type=\"button\" class=\"sender\""_q;
+		AppendAttrInt(html, u"data-sender-id", group.senderId);
+		AppendAttr(html, u"title", u"Filter by this sender"_q);
+		html += u'>';
+		html += u"by "_q;
+		html += EscapeHtml(group.senderName);
+		html += u"</button>"_q;
+	}
 	if (!timeStr.isEmpty()) {
 		html += u"<span class=\"mtime\">"_q;
 		html += EscapeHtml(timeStr);
