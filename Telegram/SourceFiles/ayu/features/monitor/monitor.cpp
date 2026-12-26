@@ -1145,8 +1145,11 @@ void SubscribeSession(not_null<Main::Session*> session) {
 		ClearSessionDownloads(session);
 	});
 
-	AyuDatabase::Monitor::failPendingMonitorFiles(
-		session->userId().bare & PeerId::kChatTypeMask);
+	const auto userId = session->userId().bare & PeerId::kChatTypeMask;
+	AyuDatabase::Monitor::failPendingMonitorFiles(userId);
+	// Refresh the HTML snapshot after a restart even when no new download
+	// event fires (and after an app update replaced the report shell).
+	ScheduleMonitorReport(userId);
 
 	session->data().newItemAdded(
 	) | rpl::filter([=](not_null<HistoryItem*> item) {
